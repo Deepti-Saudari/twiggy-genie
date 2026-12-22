@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01, T02, and T03 complete; ready for T04 (Auth & User Profile Service).  
+> **Status:** Approved architecture — T01–T04 complete; ready for T05 (ETA, Hours & Catalog Search API).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -260,7 +260,9 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 | `POST /api/auth/logout` | Bearer | Revoke current token |
 | `GET /api/auth/me` | Bearer | Fetch current user profile & allergens |
 | `POST /api/auth/tokens` | Bearer | Mint labeled MCP Bearer token (plaintext returned once only) |
-| `PATCH /api/profile` | Bearer | Update `city`, `diet`, `allergens`, `default_address`, `lat/lng`, `max_budget` |
+| `POST /api/eval/token` | Public *(eval bootstrap)* | Create fresh isolated eval user + Bearer token for automated evaluation |
+| `GET /api/profile` | Bearer | Fetch authenticated user's own profile & allergens |
+| `PATCH /api/profile` | Bearer | Update `name`, `city`, `diet`, `allergens`, `default_address`, `lat/lng`, `budget` (strictly own profile; rejects extra/ownership fields with `422`) |
 | `GET /api/restaurants` | Bearer* | Search/filter restaurants (`q`, `city`, `cuisine`, `diet`, `exclude_allergens`, `max_price_band`, `max_dish_price`, `min_rating`, `max_eta_minutes`, `spice_min`, `spice_max`, `open_only`); computes `eta_minutes` & `is_orderable_now` (*auto-merges authenticated user profile constraints) |
 | `GET /api/restaurants/{restaurant_id}/menu` | Bearer | Return restaurant details + dishes filtered/annotated with diet, Jain, allergen safety (`safe_only` toggle; unsafe items always flagged with reasons) |
 | `GET /api/cart` | Bearer | Return user's cart with authoritative subtotal, delivery fee, tax, total, ETA, budget warning, `requires_high_value_confirm` |
@@ -276,6 +278,16 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 | `POST /api/chat` | Bearer | SSE streaming Genie AI Agent endpoint (calls `/mcp` using caller's Bearer token) |
 | `GET /api/conversations` | Bearer | List user's conversations |
 | `GET /api/conversations/{id}` | Bearer | Owner-only message history & stored tool traces |
+
+### 5.1 T04 Authentication & User Profile Implementation Notes (Implemented)
+- **Code layout:** `backend/app/security.py` (crypto/time primitives), `backend/app/schemas.py` (Pydantic v2 DTOs), `backend/app/services/auth.py` (domain logic + redacted audit logging), `backend/app/deps.py` (FastAPI Bearer auth dependencies), `backend/app/routers/auth.py`, `backend/app/routers/profile.py`, `backend/app/main.py` (`create_app()`).
+- **Password hashing:** Argon2id via `argon2-cffi`. Unknown-email logins run a dummy Argon2 verification (`verify_dummy_password`) and return the same generic `401 "Invalid email or password."` error to reduce timing/enumeration leaks. Plaintext passwords are never stored or returned.
+- **Bearer token generation & storage:** `secrets.token_urlsafe(32)` with prefix `twg_` (~256 bits entropy). Only the **SHA-256 hex digest** is persisted in `auth_tokens.token_hash`; the raw token is returned once at issuance and never logged or stored in `audit_logs`.
+- **Verification, expiry & revocation:** `get_auth_context` extracts `Authorization: Bearer <token>`, hashes it, looks up `auth_tokens`, rejects unknown, revoked (`revoked_at IS NOT NULL`), or expired (`ensure_utc(expires_at) <= utcnow()`) tokens with `401` + `WWW-Authenticate: Bearer`. Default TTLs: `AUTH_TOKEN_TTL_SECONDS=604800` (7 days) and `EVAL_TOKEN_TTL_SECONDS=3600` (1 hour). `POST /api/auth/logout` revokes only the active token immediately.
+- **Profile & diet handling:** Both `GET /api/profile` and `PATCH /api/profile` operate exclusively on the authenticated user resolved from the verified token. `UserProfileUpdateRequest` sets `extra="forbid"` so client-supplied `id`/`user_id`/`email`/`password_hash` fields are rejected with `422`. API diet inputs accept `veg`, `jain`, `eggetarian` (normalized to canonical DB value `egg`), `egg`, and `nonveg`; allergen codes are validated strictly against the `allergens` table (`400` on unknown codes).
+- **Evaluation token endpoint (`POST /api/eval/token`):** Accepts `{"profile": {"diet", "allergens", "city", "budget?", ...}}`, validates diet and allergens, creates a unique synthetic user (`eval-<uuid>@twiggy-eval.local`) with a random Argon2-hashed password, stores only the SHA-256 token hash, and returns `201` with `{token, token_type: "bearer", token_id, expires_at, user}`.
+- **SQLAlchemy refresh detail:** `_load_user_with_allergens` uses `populate_existing=True` so `PATCH /api/profile` always returns freshly synced `user_allergens` rows instead of stale `selectinload` state.
+- **Security limitation to note:** `POST /api/eval/token` is intentionally unauthenticated for competition evaluation bootstrapping; disable or gate it behind an admin key in any public multi-tenant deployment outside evaluation.
 
 ---
 
@@ -475,6 +487,8 @@ stateDiagram-v2
 | `LLM_MODEL` | Agent | Provider model name (optional during scaffolding) |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` | Agent | Placeholder only; not required until T10/T11 |
 | `CORS_ORIGINS` | Backend | Comma-separated allowed frontend origins |
+| `AUTH_TOKEN_TTL_SECONDS` | Backend | Default `604800` (7 days) |
+| `EVAL_TOKEN_TTL_SECONDS` | Backend | Default `3600` (1 hour) |
 | `CONFIRMATION_TTL_SECONDS` | Backend | Default `300` |
 | `HIGH_VALUE_THRESHOLD_INR` | Backend | Default `2000` |
 | `ENFORCE_OPEN_HOURS` | Backend | Default `false` (`is_open=false` is always blocked) |
@@ -499,7 +513,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [x] **T01. Repo & Environment Bootstrap** — `git init`, `.gitignore`, `.venv`, pinned `requirements.txt` (minimal bootstrap/test deps; domain deps added per task), `.env.example`, folder skeleton (`backend/`, `mcp_server/`, `frontend/`, `eval/`). *Verify:* clean import & empty `pytest` run.
 - [x] **T02. Config & Database Layer** — `backend/app/config.py`, `db.py` (SQLAlchemy 2.x, SQLite FK pragma + Postgres support), `models.py` matching Section 4. *Verify:* 10/10 pytest checks pass on isolated temp SQLite DB with all `CHECK`/FK constraints active.
 - [x] **T03. Idempotent Dataset Seeder** — `backend/app/seed.py` loading `twiggy_genie_v1/restaurants.json` & `dishes.json` verbatim, parsing `open_hours`, populating `allergens` + `dish_allergens`, setting optional audit-only `suspicious_content_flag` (no hardcoded IDs/blocklists). *Verify:* 24/24 pytest checks pass (`test_database.py` + `test_seed.py`), idempotent CLI re-run verified on isolated temp DB (`120` restaurants, `3,000` dishes, `7` allergens, `3,133` links).
-- [ ] **T04. Auth & User Profile Service** — Argon2 password hashing, SHA-256 opaque Bearer token issue/verify/revoke, `/api/auth/*`, `/api/profile`, `user_allergens` persistence. *Verify:* pytest covers register, login, logout, token revocation, invalid token `401`, cross-user profile isolation.
+- [x] **T04. Auth & User Profile Service** — Argon2id password hashing, SHA-256 opaque Bearer token issue/verify/revoke/expiry, `/api/auth/*`, `/api/profile`, `POST /api/eval/token`, strict allergen/diet validation, redacted audit logs. *Verify:* 36/36 pytest checks pass (`test_auth.py` + `test_database.py` + `test_seed.py`), covering all 4 diets (`veg`, `jain`, `eggetarian`→`egg`, `nonveg`), isolation, expiry, revocation, and hash-only storage.
 - [ ] **T05. ETA, Hours & Catalog Search API** — `services/eta.py`, `guards.py` (diet, Jain, allergen, `is_open`, IST overnight hours with injectable clock), `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`. *Verify:* pytest checks `R001`/`D0001`, `18:00-02:00` wrap-around, `spice_level=0`, duplicate dish names, soy-free Chinese returns 0 safe veg dishes, profile allergen cannot be relaxed.
 - [ ] **T06. Cart Service & Hard Guardrails** — `/api/cart*` endpoints enforcing `is_open`, hours, diet, Jain, allergens, single-restaurant rule, authoritative totals/ETA. *Verify:* pytest rejects closed `R013`, peanut dish for peanut-allergic user, non-veg for `veg`/`jain`, egg for `egg`-allergic, restaurant switch without `replace_cart`.
 - [ ] **T07. Confirmation-ID, Orders & State Machine** — `preview_order`, atomic `place_order` (>₹2,000 check, snapshot hash, expiry, single-use replay prevention), `track_order` (time-based `PLACED → DELIVERED`), `cancel_order`, `audit_logs`. *Verify:* pytest covers valid order, expired ID, reused ID, tampered cart, missing `confirm_high_value`, concurrent double-submit, invalid cancel after `OUT_FOR_DELIVERY`, cross-user `403/404`.

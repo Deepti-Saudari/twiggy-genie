@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     groq_api_key: SecretStr | None = None
 
     # --- Security, Guardrails & Order Policy ---
+    auth_token_ttl_seconds: int = 604800  # 7 days
+    eval_token_ttl_seconds: int = 3600  # 1 hour
     confirmation_ttl_seconds: int = 300
     high_value_threshold_inr: int = 2000
     enforce_open_hours: bool = False
@@ -94,7 +96,12 @@ class Settings(BaseSettings):
             raise ValueError(f"Invalid CLOCK_TZ timezone: {value!r}") from exc
         return value
 
-    @field_validator("confirmation_ttl_seconds", "high_value_threshold_inr")
+    @field_validator(
+        "auth_token_ttl_seconds",
+        "eval_token_ttl_seconds",
+        "confirmation_ttl_seconds",
+        "high_value_threshold_inr",
+    )
     @classmethod
     def validate_positive_ints(cls, value: int) -> int:
         if value <= 0:
