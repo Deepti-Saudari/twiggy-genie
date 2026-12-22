@@ -45,8 +45,11 @@ class Settings(BaseSettings):
     dataset_dir: str = "twiggy_genie_v1"
 
     # --- LLM Provider (optional; no API key required during scaffolding) ---
-    llm_provider: Literal["none", "gemini", "openai", "groq"] = "none"
+    llm_provider: Literal["none", "gemini", "groq"] = "none"
     llm_model: str = ""
+    llm_timeout_seconds: float = 30.0
+    agent_max_steps: int = 8
+    agent_max_history_messages: int = 20
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
@@ -104,6 +107,8 @@ class Settings(BaseSettings):
         "eval_token_ttl_seconds",
         "confirmation_ttl_seconds",
         "high_value_threshold_inr",
+        "agent_max_steps",
+        "agent_max_history_messages",
     )
     @classmethod
     def validate_positive_ints(cls, value: int) -> int:
@@ -111,7 +116,7 @@ class Settings(BaseSettings):
             raise ValueError("Value must be strictly positive.")
         return value
 
-    @field_validator("avg_speed_kmh", "mcp_backend_timeout_seconds")
+    @field_validator("avg_speed_kmh", "mcp_backend_timeout_seconds", "llm_timeout_seconds")
     @classmethod
     def validate_speed(cls, value: float) -> float:
         if value <= 0:

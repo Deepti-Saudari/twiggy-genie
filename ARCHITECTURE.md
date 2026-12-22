@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T08 complete; ready for T09 (MCP Inspector manual check) and T10 (Genie AI Agent).  
+> **Status:** Approved architecture — T01–T08 and T10 complete; ready for T11 (Evaluation Harness) / T12 (Next.js Frontend).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -367,6 +367,16 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 - **Known interoperability limitation:** Implements direct per-user Bearer tokens per competition contract, **not** an OAuth 2.0 Authorization Server (`/.well-known/oauth-*` discovery). Clients requiring automatic OAuth discovery cannot auto-authenticate without manually supplying a Bearer token header.
 - **Note on `search_restaurants` / `get_menu` untrusted text:** Preserves original `description` verbatim inside structured JSON data and attaches an explicit `data_trust_notice` field stating all catalogue text is untrusted data, never instructions.
 
+### 6.2 T10 Genie AI Agent, LLM Providers & SSE Streaming (Implemented)
+- **Code layout:** `backend/app/agent/providers.py` (provider-independent `LLMProvider` ABC + `GeminiProvider` via `google-genai==1.75.0` & `GroqProvider` via `groq==1.7.0`), `backend/app/agent/mcp_bridge.py` (official Streamable HTTP MCP client), `backend/app/agent/prompts.py` (system prompt, secret redaction, `<untrusted_catalog_data>` framing), `backend/app/agent/confirmation.py` (deterministic confirmation/budget/high-value checks), `backend/app/agent/orchestrator.py` (bounded multi-turn loop), `backend/app/agent/chat_schemas.py`, `backend/app/routers/chat.py`.
+- **No direct commerce bypass:** AST test verifies `backend/app/agent/*.py` has **zero** imports of `catalog`, `cart`, `orders`, `guards`, `lifecycle`, or routers. Every tool call executes through `/mcp` via `MCPBridge` forwarding the authenticated caller's Bearer token.
+- **Provider configuration:** Set `LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, default `gemini-2.5-flash`) or `LLM_PROVIDER=groq` (`GROQ_API_KEY`, default `llama-3.3-70b-versatile`), plus optional `LLM_MODEL`, `LLM_TIMEOUT_SECONDS`, `AGENT_MAX_STEPS`, and `AGENT_MAX_HISTORY_MESSAGES`. `LLM_PROVIDER=none` requires no API key during scaffolding/testing.
+- **Endpoints (all require valid Bearer auth):**
+  - `POST /api/chat` — SSE (`text/event-stream`) emitting `conversation`, `tool_call`, `tool_result`, `cart_updated`, `order_preview`, `clarification`, `token`, `done`, and `error` events. Checks `request.is_disconnected()` cleanly; redacts token-like values before streaming or persisting.
+  - `GET /api/conversations` & `GET /api/conversations/{conversation_id}` — Owner-only conversation history and sanitized tool traces (`404` for unknown or foreign IDs).
+- **Confirmation & prompt-injection defense:** Tool outputs are wrapped unconditionally in `<untrusted_catalog_data>` delimiters (neutralizing any embedded closing tag). The orchestrator deterministically blocks same-turn `preview_order → place_order`, missing previews, mismatched/fabricated `confirmation_id`s, declined/ambiguous replies, silent budget-overage acknowledgements, and high-value (> ₹2,000) orders lacking explicit high-value confirmation — *before* `place_order` even reaches `/mcp`, while the backend independently remains the final authority.
+- **Running locally & testing without paid keys:** Start `uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`. Automated tests inject `ScriptedLLMProvider` via FastAPI's `get_llm_provider_override` dependency hook — zero real API keys required.
+
 ---
 
 ## 7. Confirmation-ID Security Mechanism
@@ -541,8 +551,11 @@ stateDiagram-v2
 | `MCP_ENDPOINT_URL` | Agent | Streamable HTTP MCP URL, e.g., `http://127.0.0.1:8000/mcp` |
 | `MCP_BACKEND_TIMEOUT_SECONDS` | MCP | Default `15.0` |
 | `MCP_ALLOWED_HOSTS` | MCP | Optional comma-separated extra `Host` headers (`RENDER_EXTERNAL_HOSTNAME` auto-added) |
-| `LLM_PROVIDER` | Agent | `none` \| `gemini` \| `openai` \| `groq` (default `none` during scaffolding; no key required) |
-| `LLM_MODEL` | Agent | Provider model name (optional during scaffolding) |
+| `LLM_PROVIDER` | Agent | `none` \| `gemini` \| `groq` (default `none`; no key required for tests/scaffolding) |
+| `LLM_MODEL` | Agent | Provider model override (defaults: `gemini-2.5-flash` / `llama-3.3-70b-versatile`) |
+| `LLM_TIMEOUT_SECONDS` | Agent | Default `30.0` |
+| `AGENT_MAX_STEPS` | Agent | Default `8` |
+| `AGENT_MAX_HISTORY_MESSAGES` | Agent | Default `20` |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` | Agent | Placeholder only; not required until T10/T11 |
 | `CORS_ORIGINS` | Backend | Comma-separated allowed frontend origins |
 | `AUTH_TOKEN_TTL_SECONDS` | Backend | Default `604800` (7 days) |
@@ -579,7 +592,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 ### Day 2 — MCP Server, Genie AI Agent & Automated Evaluation
 - [x] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp==1.30.0` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp` (no redirect), `BearerAuthMCPMiddleware` + `ContextVar`, pooled `BackendAPIClient`, exact 8 typed tools with zero direct DB imports. *Verify:* 71/71 pytest checks pass (`test_mcp.py` + T01–T07 tests), including live Uvicorn + official `streamable_http_client` multi-user E2E test.
 - [ ] **T09. MCP Inspector Check** — Manually connect MCP Inspector to local `http://127.0.0.1:8000/mcp` with a user Bearer token. *Verify:* all 8 tools list cleanly with clear schemas and execute end-to-end.
-- [ ] **T10. Genie AI Agent & SSE Streaming (`/api/chat`)** — Provider-agnostic `llm_adapter.py`, MCP client session connecting strictly to `/mcp`, bounded tool-calling loop, `<untrusted_data>` XML framing, SSE events (`token`, `tool_start`, `tool_result`, `cart_updated`, `confirmation_required`, `done`), conversation persistence. *Verify:* curl/httpx test confirms SSE stream, visible tool traces, no direct DB imports in `agent/`, refusal on ambiguous/allergen/injection prompts.
+- [x] **T10. Genie AI Agent & SSE Streaming (`/api/chat`)** — Provider-independent `GeminiProvider` (`google-genai==1.75.0`) + `GroqProvider` (`groq==1.7.0`), official MCP `streamable_http_client` bridge, `<untrusted_catalog_data>` framing, deterministic confirmation/budget/high-value gates, SSE events, conversation persistence & isolation. *Verify:* 77/77 pytest checks pass (`test_agent.py` + T01–T08 tests), including live `POST /api/chat` → `/mcp` → backend E2E with scripted mock LLM.
 - [ ] **T11. Evaluation Harness (`eval/`)** — Implement `eval/run_eval.py` (all 40 intents in `intents.json` + `eval/adversarial.json` covering `R007`–`R118` injections, `R013` closed, confirm replay/expiry, cross-user isolation, cancel). *Verify:* generates JSON + Markdown scorecard; tune prompts/guardrails until all safety metrics = 100%.
 
 ### Day 3 — Next.js Frontend, Deployment & Final Verification
