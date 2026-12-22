@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     # --- Service URLs (single Render service hosts API + /mcp) ---
     backend_base_url: str = "http://127.0.0.1:8000"
     mcp_endpoint_url: str = "http://127.0.0.1:8000/mcp"
+    mcp_backend_timeout_seconds: float = 15.0
+    mcp_allowed_hosts: str = ""
+    render_external_hostname: str | None = None
 
     # --- Dataset Source (read-only) ---
     dataset_dir: str = "twiggy_genie_v1"
@@ -108,11 +111,11 @@ class Settings(BaseSettings):
             raise ValueError("Value must be strictly positive.")
         return value
 
-    @field_validator("avg_speed_kmh")
+    @field_validator("avg_speed_kmh", "mcp_backend_timeout_seconds")
     @classmethod
     def validate_speed(cls, value: float) -> float:
         if value <= 0:
-            raise ValueError("AVG_SPEED_KMH must be greater than zero.")
+            raise ValueError("Value must be greater than zero.")
         return value
 
     @field_validator(
@@ -166,6 +169,21 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> list[str]:
         """Parse comma-separated CORS origins into a clean list."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def mcp_allowed_hosts_list(self) -> list[str]:
+        """Return Host header allowlist for MCP Streamable HTTP transport security."""
+        hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*", "testserver"]
+        if self.mcp_allowed_hosts:
+            for item in self.mcp_allowed_hosts.split(","):
+                cleaned = item.strip()
+                if cleaned and cleaned not in hosts:
+                    hosts.append(cleaned)
+        if self.render_external_hostname:
+            host = self.render_external_hostname.strip()
+            if host and host not in hosts:
+                hosts.append(host)
+        return hosts
 
 
 @lru_cache(maxsize=1)

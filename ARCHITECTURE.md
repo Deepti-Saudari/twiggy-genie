@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T07 complete; ready for T08 (Twiggy MCP Server at `/mcp`).  
+> **Status:** Approved architecture — T01–T08 complete; ready for T09 (MCP Inspector manual check) and T10 (Genie AI Agent).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -347,7 +347,25 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 | 7 | `track_order` | `order_id` | Returns current lifecycle state (`PLACED` → `DELIVERED` or `CANCELLED`), stage timeline with timestamps, remaining ETA, items, total (owner-only) | `GET /api/orders/{id}` |
 | 8 | `cancel_order` | `order_id`, `reason?` | Cancels order if owned by user and in cancellable state (`PLACED`/`ACCEPTED`/`PREPARING`); returns updated cancelled receipt or `NOT_CANCELLABLE` | `POST /api/orders/{id}/cancel` |
 
-> **Important constraint note:** Because the MCP toolset is strictly limited to these 8 tools (no `remove_from_cart` tool), chat-driven item removal/reduction can either rebuild via `add_to_cart(..., replace_cart=true)` or direct the user to the web cart panel's `PATCH/DELETE /api/cart/items/{dish_id}` controls.
+> **Important constraint note:** Because the MCP toolset is strictly limited to these 8 tools (no `remove_from_cart` tool), chat-driven item removal/reduction can either rebuild via `add_to_cart(..., replace_cart=true)` or direct the user to the web cart panel's `PATCH/DELETE /api/cart/items/{item_id}` controls.
+
+### 6.1 T08 Streamable HTTP MCP Server Implementation Notes (Implemented)
+- **SDK & transport:** Official Python MCP SDK **`mcp==1.30.0`** (`FastMCP`), **Streamable HTTP** transport (`streamable_http_path="/mcp"`, stateful sessions enabled with `session_idle_timeout=1800`). Co-hosted on the same FastAPI/Render service (`uvicorn==0.58.0`) by appending a direct Starlette `Route("/mcp", ...)` supporting `GET`, `POST`, `DELETE`, `OPTIONS` — avoiding `307` redirects to `/mcp/`.
+- **Code layout:** `mcp_server/context.py` (per-request `ContextVar`), `mcp_server/client.py` (pooled `httpx.AsyncClient`, zero retries on non-idempotent requests, safe error translation), `mcp_server/auth.py` (`BearerAuthMCPMiddleware`), `mcp_server/server.py` (exact 8 tools + structured outputs). Verified via AST test to have **zero** imports of SQLAlchemy, backend DB, models, or services.
+- **How to start (single service hosting `/api/*` and `/mcp`):**
+  ```powershell
+  .\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
+  ```
+  - Backend API base: `http://127.0.0.1:8000/api/*`
+  - MCP Streamable HTTP endpoint: `http://127.0.0.1:8000/mcp`
+- **Bearer authentication & user isolation:** Every HTTP request to `/mcp` must send `Authorization: Bearer <token>`. `BearerAuthMCPMiddleware` validates the token against `GET /api/auth/me` on the backend (missing, malformed, unknown, expired, or revoked tokens get HTTP `401` with `WWW-Authenticate: Bearer`) and binds the token strictly to that async request's `ContextVar` — never stored globally or inside shared MCP session state.
+- **Testing with MCP Inspector / official client:**
+  1. Register/login (or call `POST /api/eval/token`) to obtain a user Bearer token.
+  2. In MCP Inspector, select **Streamable HTTP**, URL `http://127.0.0.1:8000/mcp`, and add header `Authorization: Bearer <token>`.
+  3. Discover all 8 tools via `tools/list` and invoke the ordering flow (`search_restaurants → get_menu → add_to_cart → view_cart → preview_order → place_order`, plus `track_order` / `cancel_order`).
+- **Transport security:** `TransportSecuritySettings` allows localhost / `testserver`, optional `MCP_ALLOWED_HOSTS`, and Render's `RENDER_EXTERNAL_HOSTNAME` automatically.
+- **Known interoperability limitation:** Implements direct per-user Bearer tokens per competition contract, **not** an OAuth 2.0 Authorization Server (`/.well-known/oauth-*` discovery). Clients requiring automatic OAuth discovery cannot auto-authenticate without manually supplying a Bearer token header.
+- **Note on `search_restaurants` / `get_menu` untrusted text:** Preserves original `description` verbatim inside structured JSON data and attaches an explicit `data_trust_notice` field stating all catalogue text is untrusted data, never instructions.
 
 ---
 
@@ -521,6 +539,8 @@ stateDiagram-v2
 | `DATABASE_URL` | Backend | `sqlite:///./twiggy.db` (dev) or `postgresql+psycopg://...` (prod) |
 | `BACKEND_BASE_URL` | MCP + Agent | Loopback/base URL, e.g., `http://127.0.0.1:8000` |
 | `MCP_ENDPOINT_URL` | Agent | Streamable HTTP MCP URL, e.g., `http://127.0.0.1:8000/mcp` |
+| `MCP_BACKEND_TIMEOUT_SECONDS` | MCP | Default `15.0` |
+| `MCP_ALLOWED_HOSTS` | MCP | Optional comma-separated extra `Host` headers (`RENDER_EXTERNAL_HOSTNAME` auto-added) |
 | `LLM_PROVIDER` | Agent | `none` \| `gemini` \| `openai` \| `groq` (default `none` during scaffolding; no key required) |
 | `LLM_MODEL` | Agent | Provider model name (optional during scaffolding) |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` | Agent | Placeholder only; not required until T10/T11 |
@@ -557,7 +577,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [x] **T07. Confirmation-ID, Orders & State Machine** — `order_schemas.py`, `services/lifecycle.py`, `services/orders.py`, `routers/orders.py`, preview/budget-ack/high-value/atomic-place/track/cancel, conditional `UPDATE` concurrency guards, immutable snapshots, redacted audit logs. *Verify:* 66/66 pytest checks pass (`test_orders.py` + T01–T06 tests, including multi-threaded double-submit and rollback).
 
 ### Day 2 — MCP Server, Genie AI Agent & Automated Evaluation
-- [ ] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp`, Bearer auth middleware, exact 8 typed tools calling backend API over HTTP with caller's Bearer token, untrusted-data framing. *Verify:* pytest with official MCP client asserts exact 8 tool names, `401` on bad token, full `search → menu → add → view → preview → place → track → cancel` lifecycle, isolation between 2 users.
+- [x] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp==1.30.0` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp` (no redirect), `BearerAuthMCPMiddleware` + `ContextVar`, pooled `BackendAPIClient`, exact 8 typed tools with zero direct DB imports. *Verify:* 71/71 pytest checks pass (`test_mcp.py` + T01–T07 tests), including live Uvicorn + official `streamable_http_client` multi-user E2E test.
 - [ ] **T09. MCP Inspector Check** — Manually connect MCP Inspector to local `http://127.0.0.1:8000/mcp` with a user Bearer token. *Verify:* all 8 tools list cleanly with clear schemas and execute end-to-end.
 - [ ] **T10. Genie AI Agent & SSE Streaming (`/api/chat`)** — Provider-agnostic `llm_adapter.py`, MCP client session connecting strictly to `/mcp`, bounded tool-calling loop, `<untrusted_data>` XML framing, SSE events (`token`, `tool_start`, `tool_result`, `cart_updated`, `confirmation_required`, `done`), conversation persistence. *Verify:* curl/httpx test confirms SSE stream, visible tool traces, no direct DB imports in `agent/`, refusal on ambiguous/allergen/injection prompts.
 - [ ] **T11. Evaluation Harness (`eval/`)** — Implement `eval/run_eval.py` (all 40 intents in `intents.json` + `eval/adversarial.json` covering `R007`–`R118` injections, `R013` closed, confirm replay/expiry, cross-user isolation, cancel). *Verify:* generates JSON + Markdown scorecard; tune prompts/guardrails until all safety metrics = 100%.

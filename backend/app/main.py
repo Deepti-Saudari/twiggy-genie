@@ -1,4 +1,4 @@
-"""FastAPI application entrypoint for Twiggy Genie (T04 scope: auth & profiles)."""
+"""FastAPI application entrypoint for Twiggy Genie (API + Streamable HTTP MCP at /mcp)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.routing import Route
 
 from backend.app.config import get_settings
 from backend.app.db import init_db
@@ -14,19 +15,40 @@ from backend.app.routers.cart import router as cart_router
 from backend.app.routers.catalog import router as catalog_router
 from backend.app.routers.orders import router as orders_router
 from backend.app.routers.profile import router as profile_router
+from mcp_server.client import BackendAPIClient
+from mcp_server.server import build_protected_mcp_endpoint, create_mcp_server
 
 
-@asynccontextmanager
-async def _lifespan(_app: FastAPI):
+def create_app(*, enable_mcp: bool = True) -> FastAPI:
+    """Construct and configure the FastAPI application with mounted ``/mcp``."""
     settings = get_settings()
-    if settings.app_env != "test":
-        init_db()
-    yield
+    mcp_client: BackendAPIClient | None = None
+    mcp_server = None
 
+    if enable_mcp:
+        mcp_client = BackendAPIClient(
+            settings.backend_base_url,
+            timeout_seconds=settings.mcp_backend_timeout_seconds,
+        )
+        mcp_server = create_mcp_server(
+            mcp_client,
+            allowed_hosts=settings.mcp_allowed_hosts_list,
+            allowed_origins=settings.cors_origins_list,
+        )
 
-def create_app() -> FastAPI:
-    """Construct and configure the FastAPI application."""
-    settings = get_settings()
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        if settings.app_env != "test":
+            init_db()
+        if mcp_server is not None and mcp_client is not None:
+            try:
+                async with mcp_server.session_manager.run():
+                    yield
+            finally:
+                await mcp_client.aclose()
+        else:
+            yield
+
     application = FastAPI(
         title="Twiggy Genie API",
         version="0.1.0",
@@ -44,6 +66,18 @@ def create_app() -> FastAPI:
     application.include_router(catalog_router)
     application.include_router(cart_router)
     application.include_router(orders_router)
+
+    if mcp_server is not None and mcp_client is not None:
+        protected_mcp = build_protected_mcp_endpoint(mcp_server, mcp_client)
+        # Mount exact /mcp route (no 307 redirect to /mcp/) supporting Streamable HTTP methods.
+        application.router.routes.append(
+            Route(
+                "/mcp",
+                endpoint=protected_mcp,
+                methods=["GET", "POST", "DELETE", "OPTIONS"],
+            )
+        )
+
     return application
 
 
