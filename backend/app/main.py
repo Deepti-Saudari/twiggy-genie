@@ -12,6 +12,7 @@ from backend.app.db import init_db
 from backend.app.routers.auth import router as auth_router
 from backend.app.routers.cart import router as cart_router
 from backend.app.routers.catalog import router as catalog_router
+from backend.app.routers.orders import router as orders_router
 from backend.app.routers.profile import router as profile_router
 
 
@@ -42,6 +43,7 @@ def create_app() -> FastAPI:
     application.include_router(profile_router)
     application.include_router(catalog_router)
     application.include_router(cart_router)
+    application.include_router(orders_router)
     return application
 
 

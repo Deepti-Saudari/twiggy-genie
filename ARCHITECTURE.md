@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T06 complete; ready for T07 (Confirmation-ID, Orders & State Machine).  
+> **Status:** Approved architecture — T01–T07 complete; ready for T08 (Twiggy MCP Server at `/mcp`).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -314,6 +314,19 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 - **Jain compliance limitation:** The dataset supplies only a boolean `jain_friendly` flag without full ingredient lists or kitchen cross-contamination metadata. The backend enforces the structured flag conservatively, but cannot independently verify root vegetables, onion/garlic, or preparation cross-contamination.
 - **Known limitations:** No row-level optimistic locking on concurrent multi-tab cart writes beyond SQLite `busy_timeout`; updating a user's profile to add an allergy blocks future `add`/`patch` mutations, while full checkout re-verification occurs in T07.
 
+### 5.4 T07 Order Management, Preview Confirmation & Lifecycle Notes (Implemented)
+- **Code layout:** `backend/app/order_schemas.py` (Pydantic v2 DTOs), `backend/app/services/lifecycle.py` (deterministic state machine & timeline), `backend/app/services/orders.py` (preview/place/track/cancel), `backend/app/routers/orders.py` (thin FastAPI routes). **Zero schema changes** were needed — T02's `Order`, `OrderItem`, and `OrderConfirmation` models satisfied all T07 requirements.
+- **Endpoints (all require valid Bearer auth):**
+  - `POST /api/orders/preview` (`200`) — Validates cart, recalculates authoritative prices (`Decimal`, configured ₹0 fee / 0% tax defaults) and ETA, checks budget & high-value threshold, invalidates earlier pending confirmations, and mints a fresh `confirmation_id` only when budget overage is acknowledged (or not exceeded).
+  - `POST /api/orders` (`201`) — Accepts `confirmation_id`, `confirm_high_value`, and optional `idempotency_key`; executes full preview-confirm-place validation, atomically consumes confirmation ID, creates `Order` + immutable `OrderItem` snapshots, and clears the cart.
+  - `GET /api/orders` (`200`) & `GET /api/orders/{order_id}` (`200`) — Owner-only listing and tracking; advances non-terminal orders deterministically on read.
+  - `POST /api/orders/{order_id}/cancel` (`200`) — Owner-only atomic cancellation allowed strictly from `PLACED`, `ACCEPTED`, or `PREPARING`.
+- **Budget vs. high-value confirmation:** Exceeding `user.max_budget` is a soft warning returning `confirmation_id: null` and `budget_acknowledgement_required: true` until `acknowledge_budget_overage: true` is supplied. Independently, orders above `HIGH_VALUE_THRESHOLD_INR` (`₹2,000` default) require `confirm_high_value: true` during `POST /api/orders`.
+- **Confirmation ID security & snapshot hash:** Cryptographically random `cnf_` + 192-bit token (`secrets.token_urlsafe(24)`), 5-minute TTL (`CONFIRMATION_TTL_SECONDS=300`), invalidated when a newer preview runs, bound to `user_id` and SHA-256 `cart_snapshot_hash` covering sorted `(dish_id, quantity, unit_price)`, `restaurant_id`, `subtotal`, `delivery_fee`, `tax`, `total`, and `delivery_address`. Unknown and foreign-user confirmation IDs both return `400 CONFIRMATION_INVALID` to avoid leaking existence.
+- **Transaction & concurrency protection:** Placement claims the confirmation ID via conditional `UPDATE ... WHERE status='pending' AND user_id=:uid AND expires_at > :now` (`synchronize_session=False`, plus `with_for_update()` on PostgreSQL) inside the same transaction as `Order` insert, `OrderItem` snapshots, `order_id` link, and `CartItem` deletion. Any failure rolls back all writes so confirmation remains `pending` and cart remains intact. Lifecycle progression and cancellation both use conditional `UPDATE`s keyed on allowed prior statuses to eliminate race conditions.
+- **Lifecycle rules:** `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` (configurable thresholds in `Settings`, default `20/45/180/360s`). Never moves backwards; `DELIVERED` and `CANCELLED` are terminal.
+- **Known limitation:** On SQLite, `with_for_update()` is skipped in favor of SQLite writer serialization + conditional `UPDATE`; on PostgreSQL, both row locking and conditional `UPDATE` apply.
+
 ---
 
 ## 6. MCP Server Tool Contracts (`/mcp`)
@@ -541,7 +554,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [x] **T04. Auth & User Profile Service** — Argon2id password hashing, SHA-256 opaque Bearer token issue/verify/revoke/expiry, `/api/auth/*`, `/api/profile`, `POST /api/eval/token`, strict allergen/diet validation, redacted audit logs. *Verify:* 36/36 pytest checks pass (`test_auth.py` + `test_database.py` + `test_seed.py`), covering all 4 diets (`veg`, `jain`, `eggetarian`→`egg`, `nonveg`), isolation, expiry, revocation, and hash-only storage.
 - [x] **T05. ETA, Hours & Catalog Search API** — `services/eta.py`, `services/hours.py`, `services/catalog.py`, `catalog_schemas.py`, `routers/catalog.py` (`GET /api/restaurants`, `GET /api/restaurants/{id}`, `GET /api/restaurants/{id}/menu`, `GET /api/dishes/{id}`), optional Bearer auth with strict profile safety baseline. *Verify:* 45/45 pytest checks pass (`test_catalog.py` + `test_auth.py` + `test_database.py` + `test_seed.py`).
 - [x] **T06. Cart Service & Hard Guardrails** — `services/guards.py`, `services/cart.py`, `cart_schemas.py`, `routers/cart.py` (`/api/cart*`), `Decimal` totals, consolidation, `1–50` qty limits, single-restaurant atomic replace, strict diet/Jain/allergen/availability enforcement reusing T05, redacted audit logs. *Verify:* 53/53 pytest checks pass (`test_cart.py` + T01–T05 tests).
-- [ ] **T07. Confirmation-ID, Orders & State Machine** — `preview_order`, atomic `place_order` (>₹2,000 check, snapshot hash, expiry, single-use replay prevention), `track_order` (time-based `PLACED → DELIVERED`), `cancel_order`, `audit_logs`. *Verify:* pytest covers valid order, expired ID, reused ID, tampered cart, missing `confirm_high_value`, concurrent double-submit, invalid cancel after `OUT_FOR_DELIVERY`, cross-user `403/404`.
+- [x] **T07. Confirmation-ID, Orders & State Machine** — `order_schemas.py`, `services/lifecycle.py`, `services/orders.py`, `routers/orders.py`, preview/budget-ack/high-value/atomic-place/track/cancel, conditional `UPDATE` concurrency guards, immutable snapshots, redacted audit logs. *Verify:* 66/66 pytest checks pass (`test_orders.py` + T01–T06 tests, including multi-threaded double-submit and rollback).
 
 ### Day 2 — MCP Server, Genie AI Agent & Automated Evaluation
 - [ ] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp`, Bearer auth middleware, exact 8 typed tools calling backend API over HTTP with caller's Bearer token, untrusted-data framing. *Verify:* pytest with official MCP client asserts exact 8 tool names, `401` on bad token, full `search → menu → add → view → preview → place → track → cancel` lifecycle, isolation between 2 users.
