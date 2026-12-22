@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01 & T02 complete; ready for T03 (Idempotent Dataset Seeder).  
+> **Status:** Approved architecture — T01, T02, and T03 complete; ready for T04 (Auth & User Profile Service).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -227,13 +227,17 @@ erDiagram
 - **`users` ↔ `order_confirmations` (`1 : N`) ↔ `orders` (`0..1`):** `preview_order` mints a pending confirmation tied to `user_id` + `cart_snapshot_hash`. A valid `place_order` consumes it atomically and links `order_id` back to the confirmation so it can never be reused.
 - **`orders` ↔ `order_items` (`1 : N`) → `dishes` (`N : 1`):** Line items snapshot `dish_name_snapshot` and `unit_price_snapshot` at order time so later catalog edits never distort historical orders.
 
-### 4.4 Database Import Rules (Idempotent Seeder)
-- Read `twiggy_genie_v1/restaurants.json` and `twiggy_genie_v1/dishes.json` directly (read-only).
-- Parse `open_hours` into `open_time`, `close_time`, and `is_overnight = (close_time < open_time)`.
-- Compute an optional `suspicious_content_flag` using generic heuristic inspection on catalogue text (strictly for **auditing/observability**, **never** using hardcoded restaurant IDs or known malicious strings, and **never** serving as the primary security control — never mutate or strip the original `description`).
-- Use `UPSERT` / insert-if-absent keyed on exact `id` (`R001`–`R120`, `D0001`–`D3000`).
-- Verify post-seed assertions: `restaurants == 120`, `dishes == 3000`, `dishes per restaurant == 25`, `allergens == 7`, `orphans == 0`.
-- Path to PostgreSQL: switch `DATABASE_URL` (`postgres://` and `postgresql://` are automatically normalized to `postgresql+psycopg://`), install `psycopg[binary]`, run the same SQLAlchemy `create_all` + idempotent seed script at startup (or dedicated release command).
+### 4.4 Database Import Rules (Idempotent Seeder — Implemented in T03)
+- **Location:** `backend/app/seed.py` (tests in `backend/tests/test_seed.py`).
+- **Canonical source:** `twiggy_genie_v1/restaurants.json` and `twiggy_genie_v1/dishes.json` (read-only; CSV mirrors match JSON with 0 content mismatches).
+- **How to run (from project root):**
+  - `python -m backend.app.seed` (uses `DATABASE_URL` and `DATASET_DIR` from settings / `.env`; accepts optional `--dataset-dir <path>`).
+  - Runs `init_db()` non-destructively, never prints database paths or credentials, and exits `0` on success / `1` on failure.
+- **Validation & untrusted data handling:** Rejects missing files, duplicate IDs, non-strict ints/bools, invalid `open_hours`, `price_band` outside `1–3`, `spice_level` outside `0–5`, invalid `veg_type`, or invalid coordinates with `DatasetValidationError` before writing. Computes generic regex-based `suspicious_content_flag` strictly for auditing/observability (no hardcoded IDs or payload blocklists; never modifies original descriptions).
+- **Idempotency strategy:** Upserts rows by primary key (`restaurants.id`, `allergens.code`, `dishes.id`), updates only changed attributes, syncs `dish_allergens` links **only** for the dish IDs being imported, and never deletes unrelated database records or drops tables.
+- **Transaction & rollback behavior:** Executes inside one `session_scope()` transaction in parent-before-child order (`restaurants` + `allergens` → flush → `dishes` → flush → `dish_allergens`). Any validation error or foreign-key `IntegrityError` rolls back the entire import so no partial data is committed.
+- **Verified import counts (`twiggy_genie_v1/`):** `120` restaurants (`9` closed, `12` overnight `18:00-02:00`, `price_band` in `{1, 2, 3}`, `8` flagged audit-only descriptions), `3,000` dishes (`25` per restaurant, `spice_level` in `{0..5}`, `739` repeated `(restaurant_id, name)` pairs preserved), `7` canonical allergens, and `3,133` `dish_allergens` links.
+- **Path to PostgreSQL:** Switch `DATABASE_URL` (`postgres://` and `postgresql://` normalize to `postgresql+psycopg://`), install `psycopg[binary]`, and run `python -m backend.app.seed`.
 
 ### 4.5 T02 Database Model Design Notes (Implemented)
 - **Constraint naming convention:** `Base.metadata` sets explicit `pk_`, `fk_`, `uq_`, `ix_`, and `ck_` naming rules so SQLite/PostgreSQL schemas stay deterministic and ready for future Alembic migrations if ever introduced.
@@ -494,7 +498,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 ### Day 1 — Foundation, Database & Commerce Backend Core
 - [x] **T01. Repo & Environment Bootstrap** — `git init`, `.gitignore`, `.venv`, pinned `requirements.txt` (minimal bootstrap/test deps; domain deps added per task), `.env.example`, folder skeleton (`backend/`, `mcp_server/`, `frontend/`, `eval/`). *Verify:* clean import & empty `pytest` run.
 - [x] **T02. Config & Database Layer** — `backend/app/config.py`, `db.py` (SQLAlchemy 2.x, SQLite FK pragma + Postgres support), `models.py` matching Section 4. *Verify:* 10/10 pytest checks pass on isolated temp SQLite DB with all `CHECK`/FK constraints active.
-- [ ] **T03. Idempotent Dataset Seeder** — `backend/app/seed.py` loading `twiggy_genie_v1/restaurants.json` & `dishes.json` verbatim, parsing `open_hours`, populating `allergens` + `dish_allergens`, setting optional audit-only `suspicious_content_flag` (no hardcoded IDs/blocklists). *Verify:* run twice; assert 120 restaurants, 3,000 dishes, 7 allergens, 0 orphans, `spice_level` 0–5 present, `R001`/`D0001` intact.
+- [x] **T03. Idempotent Dataset Seeder** — `backend/app/seed.py` loading `twiggy_genie_v1/restaurants.json` & `dishes.json` verbatim, parsing `open_hours`, populating `allergens` + `dish_allergens`, setting optional audit-only `suspicious_content_flag` (no hardcoded IDs/blocklists). *Verify:* 24/24 pytest checks pass (`test_database.py` + `test_seed.py`), idempotent CLI re-run verified on isolated temp DB (`120` restaurants, `3,000` dishes, `7` allergens, `3,133` links).
 - [ ] **T04. Auth & User Profile Service** — Argon2 password hashing, SHA-256 opaque Bearer token issue/verify/revoke, `/api/auth/*`, `/api/profile`, `user_allergens` persistence. *Verify:* pytest covers register, login, logout, token revocation, invalid token `401`, cross-user profile isolation.
 - [ ] **T05. ETA, Hours & Catalog Search API** — `services/eta.py`, `guards.py` (diet, Jain, allergen, `is_open`, IST overnight hours with injectable clock), `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`. *Verify:* pytest checks `R001`/`D0001`, `18:00-02:00` wrap-around, `spice_level=0`, duplicate dish names, soy-free Chinese returns 0 safe veg dishes, profile allergen cannot be relaxed.
 - [ ] **T06. Cart Service & Hard Guardrails** — `/api/cart*` endpoints enforcing `is_open`, hours, diet, Jain, allergens, single-restaurant rule, authoritative totals/ETA. *Verify:* pytest rejects closed `R013`, peanut dish for peanut-allergic user, non-veg for `veg`/`jain`, egg for `egg`-allergic, restaurant switch without `replace_cart`.
