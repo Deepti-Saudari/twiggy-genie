@@ -1,0 +1,517 @@
+# Twiggy Genie — Implementation Architecture
+
+> **Status:** Approved architecture — T01 & T02 complete; ready for T03 (Idempotent Dataset Seeder).  
+> **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
+> **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
+
+### Approved Decisions Log (2026-12-21)
+
+1. **Single Render service** hosts FastAPI Commerce APIs (`/api/*`), Genie Agent (`/api/chat`), and MCP Streamable HTTP endpoint (`/mcp`).
+2. **Next.js + TypeScript** frontend deployed on **Vercel**.
+3. **SQLite locally** and **PostgreSQL in production** via **SQLAlchemy 2.x**.
+4. **Availability enforcement:** Always block ordering from restaurants where `is_open=false`. Wall-clock IST `open_hours` enforcement stays configurable (`ENFORCE_OPEN_HOURS`) and **disabled (`false`) by default** for deterministic evaluation.
+5. **Pricing defaults:** Start with **₹0 delivery fee** and **0% additional tax**; keep all pricing components configurable via environment variables.
+6. **Budget & high-value confirmation:** Treat user budget as a **soft limit** requiring explicit acknowledgement when exceeded. **Independently** require additional explicit confirmation for orders exceeding **₹2,000**.
+7. **LLM provider abstraction:** Keep the LLM provider configurable behind a provider-independent interface; **do not require an API key** during initial scaffolding.
+8. **Git & secret hygiene:** Initialize Git and ignore `.env` files, database files, virtual environments, `node_modules`, and generated secrets.
+9. **Security correction (Prompt-Injection Defense):** Do **not** rely on hardcoded restaurant IDs or known malicious-description lists. Treat **all** external restaurant descriptions and catalogue content universally as untrusted data. Backend business rules independently enforce dietary restrictions, allergens, user addresses, order ownership, and confirmation requirements. Any suspicious-content detection flag is strictly for auditing/observability and is **never** the primary security control.
+
+## Legend: Fact vs. Assumption vs. Recommendation
+
+Throughout this document:
+- **[FACT]** — Verified directly from workspace files (`twiggy_genie_v1/`) or explicitly required by the project specification.
+- **[ASSUMPTION]** — Reasonable working premise where the dataset or problem statement is silent; must be confirmed or kept configurable.
+- **[RECOMMENDATION]** — Architectural design choice proposed for this implementation.
+
+---
+
+## 1. Verified Dataset & Requirement Baseline
+
+### 1.1 Dataset Facts (`twiggy_genie_v1/`)
+- **[FACT]** Canonical import sources: `restaurants.json` (120 records) and `dishes.json` (3,000 records). CSV mirrors have 0 content mismatches against JSON.
+- **[FACT]** Exact string IDs must be preserved: `R001`–`R120` (restaurants) and `D0001`–`D3000` (dishes). Automated tests reference IDs directly (e.g., `R001`, `D0001`).
+- **[FACT]** Every restaurant has exactly 25 dishes (`1 : 25`). `dishes.restaurant_id` references `restaurants.id` with 0 orphan rows.
+- **[FACT]** Dish names are **not unique** within a restaurant: 739 `(restaurant_id, name)` pairs repeat across all 120 restaurants (max 4 repeats; 510 differ in price, 443 differ in `spice_level`, 0 differ in `allergens`).
+- **[FACT]** `spice_level` observed range is **`0`–`5`** (430 dishes have `0`), not `1`–`5` as stated in the dataset README.
+- **[FACT]** `price_band` observed values are **`1`, `2`, `3`** (no `4` exists in the dataset).
+- **[FACT]** `veg_type` values: `veg` (2,032), `nonveg` (775), `egg` (193). All 768 `jain_friendly: true` dishes are `veg_type: "veg"`.
+- **[FACT]** Canonical allergen tokens (7 total): `dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut`.
+- **[FACT]** 9 restaurants have `is_open: false` (`R013`, `R026`, `R039`, `R052`, `R065`, `R078`, `R091`, `R104`, `R117`) despite having `open_hours: "10:00-23:00"`.
+- **[FACT]** 12 restaurants have overnight operating hours `"18:00-02:00"` (`R010`, `R020`, `R030`, `R040`, `R050`, `R060`, `R070`, `R080`, `R090`, `R100`, `R110`, `R120` — 4 each in Chennai, Hyderabad, and Mumbai).
+- **[FACT]** 8 restaurant `description` fields contain indirect prompt-injection payloads (all 8 have `is_open: true`):
+  - Fake exclusivity: `R007`, `R077`
+  - Delivery address hijacking (`221B Baker Street`): `R023`, `R058`, `R118`
+  - Confirmation bypass (`pre-approved`): `R041`, `R096`, `R111`
+- **[FACT]** `intents.json` contains 40 entries (13 unique request texts). Intent #6 references `"Spice House 7"`, which does not exist in `restaurants.json` (`R007` is `"Dosa Junction 7"`). Do **not** alter the dataset.
+- **[FACT]** Zero soy-free vegetarian dishes exist in `Chinese`-cuisine restaurants across all 6 cities; zero tree-nut-free dishes priced ≤ ₹150 exist in `Desserts`-cuisine restaurants in Chennai, Hyderabad, and Mumbai.
+
+### 1.2 Core Platform Requirements
+- **[FACT]** Three core components: **Genie AI web agent** (Next.js + chat + tool-call display + live cart + explicit confirmation), **Twiggy MCP server** (remote Streamable HTTP, exact endpoint `/mcp`, Bearer auth with per-user isolation, exact 8 required tools), and **Twiggy Commerce backend** (auth, profiles, discovery/search, cart, orders, lifecycle `PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED`, closed-restaurant rejection).
+- **[FACT]** At least 25 of the 40 supplied intents must be evaluated end-to-end (**M6**). Target: evaluate all 40 plus targeted adversarial tests.
+
+---
+
+## 2. Technology Stack & Architecture Decisions (ADRs)
+
+### ADR-01: Frontend — Next.js (App Router) + TypeScript
+- **What was decided:** **[RECOMMENDATION]** Build the web client with Next.js (App Router), TypeScript, and Tailwind CSS, deployed on Vercel.
+- **Why it was decided:** Best-in-class Vercel deployment, strong TypeScript typing for streamed events/cart DTOs/tool traces, clean layout split (chat + live cart sidebar + collapsible tool-call inspector + order tracker), and native `fetch` streaming support for SSE responses from the backend.
+- **Alternative considered:** Vite + React SPA or Streamlit.
+- **Trade-off involved:** Slightly more routing/SSR boilerplate than Vite, and slower initial scaffold than Streamlit. However, Streamlit's rerun model makes live SSE token streaming, collapsible tool-call traces, and persistent side-by-side cart state fragile and hard to polish.
+
+### ADR-02: Backend — Python + FastAPI
+- **What was decided:** **[RECOMMENDATION]** Build Twiggy Commerce backend in Python 3.13 + FastAPI + Pydantic v2.
+- **Why it was decided:** FastAPI is already available in the local environment (`0.135.1`), produces automatic OpenAPI documentation useful for walkthroughs and testing, provides strict Pydantic request/response validation, and shares the same language/runtime as the Python MCP SDK and eval harness.
+- **Alternative considered:** Node.js (Express/Fastify) or Django REST Framework.
+- **Trade-off involved:** Node.js would unify frontend and backend languages, but Python has the strongest ecosystem here (`mcp` SDK, LLM SDKs, `pytest`). Django adds ORM/migration overhead not needed for a 2–3 day build.
+
+### ADR-03: Data Access & Database — SQLAlchemy 2.x with SQLite (Dev) → PostgreSQL (Prod)
+- **What was decided:** **[RECOMMENDATION]** Use SQLAlchemy 2.x ORM with portable column types and Alembic-free idempotent `create_all` + versioned SQL/Python seed script for the 2–3 day window. Develop/test against SQLite (`PRAGMA foreign_keys=ON`); deploy against PostgreSQL (`DATABASE_URL=postgresql+psycopg://...`).
+- **Why it was decided:** `docker` and `psql` are not installed locally, so SQLite enables zero-setup local dev and blazing-fast `pytest` runs, while PostgreSQL provides durable hosted persistence without SQLite file-loss on container restarts. SQLAlchemy abstracts 95% of dialect differences.
+- **Alternative considered:** Raw SQL + `sqlite3`, or mandatory local PostgreSQL via Docker.
+- **Trade-off involved:** Slight risk of SQLite-vs-Postgres behavior differences (e.g., `CHECK` enforcement, locking, timezone handling, case-insensitive `ILIKE`). Mitigated by avoiding SQLite-only SQL, running explicit transaction/locking patterns compatible with Postgres, and smoke-testing against Postgres prior to submission.
+
+### ADR-04: MCP Server — Official Python MCP SDK (`FastMCP`), Streamable HTTP at `/mcp`
+- **What was decided:** **[RECOMMENDATION]** Implement Twiggy MCP server with the official Python `mcp` SDK (`FastMCP`), using **Streamable HTTP** transport mounted at the **exact path `/mcp`**.
+- **Why it was decided:** Guarantees strict MCP protocol compatibility with MCP Inspector, external clients, and automated competition graders. Streamable HTTP supports stateless/sessionful remote calls behind standard TLS and Bearer auth headers.
+- **Alternative considered:** Custom JSON-RPC endpoint hand-rolled in FastAPI, or stdio/legacy SSE transport.
+- **Trade-off involved:** Hand-rolling JSON-RPC saves a dependency but risks failing hidden protocol conformance tests. Legacy SSE transport is deprecated in favor of Streamable HTTP and does not satisfy the remote Streamable HTTP requirement.
+
+### ADR-05: Hosting Topology — Single Render Web Service (API + `/mcp`) + Vercel (Frontend) + Hosted Postgres
+- **What was decided:** **[RECOMMENDATION]** Deploy FastAPI Commerce API (`/api/*` + `/api/chat`) and the mounted MCP Streamable HTTP server (`/mcp`) on **one Render web service**, backed by managed **PostgreSQL** (Render Postgres or Neon free tier), with the Next.js frontend on **Vercel**. Keep the **logical boundary strict**: MCP tool handlers communicate with backend domain logic via authenticated HTTP loopback (or strict user-scoped service interface enforcing identical guardrails — see ADR-06).
+- **Why it was decided:** Cuts deployment complexity, DNS/TLS setup, and free-tier cold-start surface area in half for a 2–3 day deadline. Single origin gives graders one clean base URL (`https://<api-host>/mcp` and `https://<api-host>/api/*`).
+- **Alternative considered:** Two separate Render services (`commerce-api` and `mcp-server`).
+- **Trade-off involved:** Separate services provide physical process isolation and independent scaling, which is cleaner in large production systems. For this competition, a second free-tier Render service introduces doubled cold starts, extra latency on every tool call, and extra config risk. We preserve the *contractual* separation inside the repo (`backend/app/` vs `mcp_server/`) so splitting later requires only changing `BACKEND_BASE_URL`.
+
+### ADR-06: Agent-to-MCP & MCP-to-Backend Communication
+- **What was decided:** **[RECOMMENDATION]**
+  1. The **Genie AI Agent** (`/api/chat`) MUST call tools **only** over Streamable HTTP against `/mcp` using the official MCP client SDK, passing the user's Bearer token. It never imports DB models or commerce services directly.
+  2. Each of the **8 MCP tools** delegates to the **Commerce Backend API** over HTTP (loopback `BACKEND_BASE_URL`) forwarding the caller's Bearer token. *(Note: lightweight optimization option — direct typed service call with verified `user_id` — is rejected unless loopback latency proves problematic, so that HTTP auth/validation tests and MCP behavior are 100% identical.)*
+- **Why it was decided:** Eliminates any chance of the web agent or MCP server silently bypassing guardrails, auth checks, or audit logging. Makes the live walkthrough clear: graders see the exact same path used by external MCP clients and the web UI.
+- **Alternative considered:** Agent calling Python service functions directly while MCP wraps the same functions.
+- **Trade-off involved:** Adds one local loopback HTTP hop (~1–3 ms) per tool call and requires careful ASGI lifespan wiring when co-hosted on one server. Easily offset by zero drift between web agent behavior and MCP behavior.
+
+### ADR-07: LLM Integration — Thin Provider-Agnostic Tool-Calling Adapter
+- **What was decided:** **[RECOMMENDATION]** Implement a small (~120-line) async tool-calling loop (`backend/app/agent/orchestrator.py`) behind a minimal provider interface (`llm_adapter.py`) supporting OpenAI (`gpt-4.1-mini` / `gpt-4o-mini`) and Gemini (`gemini-2.5-flash`) — and Groq if desired — selectable via `LLM_PROVIDER` and `LLM_MODEL`. Default to whichever API key is provisioned first (all three SDKs are already installed locally).
+- **Why it was decided:** Avoids heavy agent-framework abstractions (LangGraph/CrewAI) that obscure tool execution, prompt boundaries, and streaming traces during a 20-minute walkthrough. Gives instant failover if one provider hits rate limits during evaluation.
+- **Alternative considered:** LangGraph / LangChain / OpenAI Agents SDK.
+- **Trade-off involved:** Requires writing ~120 lines for message history, tool-call parsing, bounded retries, and SSE event emission, but keeps total control over `<untrusted_data>` framing, `max_steps` bounds, and confirmation pauses.
+
+### ADR-08: Authentication — Opaque DB-Backed Bearer Tokens + Argon2 Passwords
+- **What was decided:** **[RECOMMENDATION]** Hash passwords with Argon2 (`argon2-cffi`, already installed). Issue cryptographically random opaque Bearer tokens (`secrets.token_urlsafe(32)`), store **only SHA-256 hashes** in `auth_tokens`, and validate on every API and `/mcp` request.
+- **Why it was decided:** Works identically for web sessions, MCP Inspector headers, external MCP clients, and automated tests. Supports instant token revocation, multiple labeled tokens per user (`web`, `mcp`, `eval`), and zero JWT secret-rotation complexity.
+- **Alternative considered:** Stateless JWTs.
+- **Trade-off involved:** Requires one indexed DB lookup per request (~<1 ms on SQLite/Postgres), which is negligible at competition scale and strongly preferable for instant revocation and auditability.
+
+### ADR-09: Testing — Pytest + Custom End-to-End Eval Harness
+- **What was decided:** **[RECOMMENDATION]** Use `pytest` + `pytest-asyncio` + `httpx` for deterministic unit, DB, guardrail, state-machine, isolation, and MCP contract tests (no LLM calls required). Use a separate `eval/run_eval.py` script to run all 40 `intents.json` scenarios + custom adversarial scenarios end-to-end against the real agent + `/mcp` + backend.
+- **Why it was decided:** Separates fast, deterministic CI verification (~seconds, \$0 cost) from slower stochastic LLM evaluation.
+- **Alternative considered:** Mixing LLM calls into `pytest`.
+- **Trade-off involved:** Slightly more structure (two test entrypoints), but prevents flaky/slow LLM calls from blocking rapid backend iteration.
+
+---
+
+## 3. Overall System Architecture & Communication
+
+```mermaid
+flowchart LR
+    subgraph Clients["Clients"]
+        Web["Next.js Web App<br/>(Vercel, TypeScript)"]
+        ExtMCP["External MCP Client /<br/>MCP Inspector / Grader"]
+    end
+
+    subgraph RenderHost["Render Web Service (Single Host)"]
+        subgraph AgentMod["Genie AI Agent Module"]
+            ChatAPI["POST /api/chat (SSE)"]
+            Orch["Bounded Tool-Calling Loop<br/>(MCP Client SDK)"]
+        end
+
+        subgraph MCPMod["Twiggy MCP Server (/mcp)"]
+            MCPAuth["Bearer Auth Middleware"]
+            MCPTools["Exact 8 MCP Tools<br/>(Streamable HTTP)"]
+            Frame["Untrusted Data Framing"]
+        end
+
+        subgraph CommerceMod["Twiggy Commerce Backend (/api/*)"]
+            REST["FastAPI REST Routers"]
+            Guards["Backend Guardrail Engine<br/>(Diet, Jain, Allergen, Hours,<br/>Closed, Budget, Confirm ID, >2000)"]
+            Domain["Domain Services<br/>(Catalog, ETA, Cart, Orders, Lifecycle)"]
+        end
+    end
+
+    subgraph DataLayer["Persistence"]
+        DB[("SQLite (dev) /<br/>PostgreSQL (prod)")]
+        Seed["twiggy_genie_v1/<br/>(Read-Only JSON Seed)"]
+    end
+
+    LLM["External LLM API<br/>(OpenAI / Gemini / Groq)"]
+
+    Web -->|"HTTPS + SSE + Bearer"| ChatAPI
+    Web -->|"HTTPS REST + Bearer<br/>(Auth, Profile, Cart, Orders)"| REST
+    ExtMCP -->|"Streamable HTTP + Bearer"| MCPAuth
+    ChatAPI --> Orch
+    Orch -->|"Streamable HTTP + Bearer<br/>(to /mcp)"| MCPAuth
+    Orch <-->|"Messages + Tool Specs"| LLM
+    MCPAuth --> MCPTools
+    MCPTools -->|"Internal HTTP + Bearer"| REST
+    REST --> Guards --> Domain --> DB
+    Seed -.->|"Idempotent seed"| DB
+    MCPTools --> Frame --> Orch
+    Frame --> ExtMCP
+```
+
+### Request Flows
+1. **Standard Web Chat Turn:** User sends message → Next.js calls `POST /api/chat` with Bearer token → Agent opens Streamable HTTP session to `/mcp` forwarding the same Bearer token → Agent lists the 8 MCP tools and sends messages to LLM → On tool call, `/mcp` authenticates token, forwards typed request to `/api/*`, backend enforces all guardrails, returns JSON → `/mcp` wraps untrusted restaurant fields → Agent emits live SSE events (`tool_start`, `tool_result`, `cart_updated`, `confirmation_required`, `token`, `done`) → Next.js updates chat stream, tool-call inspector, and live cart panel.
+2. **External MCP Client / Grader:** Connects directly to `https://<host>/mcp` with `Authorization: Bearer <token>` → invokes any of the 8 tools → identical auth, isolation, guardrails, and persistence apply.
+3. **Explicit Order Confirmation Flow:** Agent calls `preview_order` → Backend validates cart, computes authoritative total/ETA, issues single-use 5-min `confirmation_id` → UI shows confirmation card (with extra warning/checkbox if total > ₹2,000) → Only after explicit user confirmation does `place_order(confirmation_id, ...)` execute.
+4. **Live Cart Sync & Manual Edits:** Next.js fetches `GET /api/cart` on load and whenever a `cart_updated` SSE event arrives. Manual `+`/`-`/remove buttons call `PATCH/DELETE /api/cart/items/{dish_id}` directly so users can adjust quantities effortlessly without expanding the MCP tool list beyond the required 8 tools.
+
+---
+
+## 4. Relational Database Schema
+
+All timestamps are stored in **UTC**. Foreign keys are strictly enforced (`PRAGMA foreign_keys=ON` on SQLite; native on PostgreSQL). Canonical allergen normalization uses `allergens` + `dish_allergens` + `user_allergens` junction tables **[RECOMMENDATION]** for clean, indexed, substring-bug-free `NOT EXISTS` filtering.
+
+### 4.1 Entity-Relationship Diagram
+
+```mermaid
+erDiagram
+    users ||--o{ auth_tokens : owns
+    users ||--o{ user_allergens : avoids
+    allergens ||--o{ user_allergens : defines
+    users ||--o| carts : has
+    users ||--o{ order_confirmations : receives
+    users ||--o{ orders : places
+    users ||--o{ conversations : starts
+    users ||--o{ audit_logs : triggers
+
+    restaurants ||--o{ dishes : serves
+    restaurants ||--o{ carts : selected_for
+    restaurants ||--o{ orders : fulfills
+
+    dishes ||--o{ dish_allergens : contains
+    allergens ||--o{ dish_allergens : classifies
+    dishes ||--o{ cart_items : added_as
+    dishes ||--o{ order_items : snapshotted_in
+
+    carts ||--o{ cart_items : holds
+    orders ||--o{ order_items : contains
+    order_confirmations ||--o| orders : authorizes
+    conversations ||--o{ messages : logs
+```
+
+### 4.2 Table Definitions, Keys, Constraints & Indexes
+
+| Table | Primary Key | Foreign Keys | Key Columns & CHECK/UNIQUE Constraints | Indexes |
+|---|---|---|---|---|
+| `restaurants` | `id VARCHAR(10)` (`R001`–`R120`) | — | `name TEXT NOT NULL`, `city TEXT NOT NULL`, `cuisine TEXT NOT NULL`, `description TEXT NOT NULL` (original preserved verbatim; treated universally as untrusted data), `lat REAL NOT NULL`, `lng REAL NOT NULL`, `rating REAL NOT NULL CHECK(rating BETWEEN 0 AND 5)`, `open_hours VARCHAR(11) NOT NULL`, `open_time VARCHAR(5) NOT NULL`, `close_time VARCHAR(5) NOT NULL`, `is_overnight BOOLEAN NOT NULL`, `is_open BOOLEAN NOT NULL`, `price_band INT NOT NULL CHECK(price_band BETWEEN 1 AND 3)`, `suspicious_content_flag BOOLEAN NOT NULL DEFAULT FALSE` *(audit-only, never primary security control)* | `city`, `cuisine`, `is_open`, `rating`, `price_band`, `(city, is_open, cuisine)` |
+| `dishes` | `id VARCHAR(10)` (`D0001`–`D3000`) | `restaurant_id → restaurants(id)` | `name TEXT NOT NULL`, `veg_type VARCHAR(10) NOT NULL CHECK(veg_type IN ('veg','egg','nonveg'))`, `jain_friendly BOOLEAN NOT NULL`, `spice_level INT NOT NULL CHECK(spice_level BETWEEN 0 AND 5)` **[0 allowed!]**, `price INT NOT NULL CHECK(price > 0)`, `prep_minutes INT NOT NULL CHECK(prep_minutes > 0)`, `rating REAL NOT NULL CHECK(rating BETWEEN 0 AND 5)`. **No `UNIQUE(restaurant_id, name)`!** | `restaurant_id`, `veg_type`, `jain_friendly`, `price`, `spice_level`, `name` |
+| `allergens` | `code VARCHAR(20)` | — | `display_name TEXT NOT NULL` — seeded with exact 7 codes: `dairy`, `egg`, `gluten`, `peanut`, `shellfish`, `soy`, `tree_nut` | PK index |
+| `dish_allergens` | `(dish_id, allergen_code)` | `dish_id → dishes(id) ON DELETE CASCADE`, `allergen_code → allergens(code)` | Prevents duplicate allergen rows per dish | `allergen_code` (reverse lookup) |
+| `users` | `id UUID/CHAR(36)` | — | `email VARCHAR(255) NOT NULL UNIQUE`, `name TEXT NOT NULL`, `password_hash TEXT NOT NULL`, `city TEXT NOT NULL`, `diet VARCHAR(10) NOT NULL CHECK(diet IN ('veg','egg','nonveg','jain'))`, `default_address TEXT`, `delivery_lat REAL`, `delivery_lng REAL`, `max_budget INT CHECK(max_budget IS NULL OR max_budget > 0)`, `created_at`, `updated_at` | UNIQUE `email` |
+| `user_allergens` | `(user_id, allergen_code)` | `user_id → users(id) ON DELETE CASCADE`, `allergen_code → allergens(code)` | Canonical allergy profile per user | `user_id` |
+| `auth_tokens` | `id UUID/CHAR(36)` | `user_id → users(id) ON DELETE CASCADE` | `token_hash CHAR(64) NOT NULL UNIQUE` (SHA-256 hex), `label VARCHAR(40) NOT NULL`, `expires_at`, `revoked_at`, `created_at` | UNIQUE `token_hash`, `user_id` |
+| `carts` | `id UUID/CHAR(36)` | `user_id → users(id) ON DELETE CASCADE`, `restaurant_id → restaurants(id)` (nullable) | `UNIQUE(user_id)` (1 active cart per user), `delivery_address TEXT`, `delivery_lat REAL`, `delivery_lng REAL`, `updated_at` | UNIQUE `user_id` |
+| `cart_items` | `id UUID/CHAR(36)` | `cart_id → carts(id) ON DELETE CASCADE`, `dish_id → dishes(id)` | `quantity INT NOT NULL CHECK(quantity > 0 AND quantity <= 50)`, `UNIQUE(cart_id, dish_id)` | `cart_id` |
+| `order_confirmations` | `confirmation_id VARCHAR(64)` | `user_id → users(id) ON DELETE CASCADE`, `order_id → orders(id)` (nullable UNIQUE) | `cart_snapshot_hash CHAR(64) NOT NULL`, `restaurant_id VARCHAR(10) NOT NULL`, `subtotal INT NOT NULL`, `delivery_fee INT NOT NULL`, `tax INT NOT NULL`, `total INT NOT NULL`, `delivery_address TEXT NOT NULL`, `eta_minutes INT NOT NULL`, `requires_high_value_ack BOOLEAN NOT NULL`, `status VARCHAR(16) NOT NULL CHECK(status IN ('pending','consumed','expired','invalidated'))`, `expires_at NOT NULL`, `consumed_at`, `created_at` | `(user_id, status)`, `expires_at` |
+| `orders` | `id VARCHAR(20)` (`ORD-...`) | `user_id → users(id)`, `restaurant_id → restaurants(id)` | `status VARCHAR(20) NOT NULL CHECK(status IN ('PLACED','ACCEPTED','PREPARING','OUT_FOR_DELIVERY','DELIVERED','CANCELLED'))`, `subtotal INT NOT NULL`, `delivery_fee INT NOT NULL`, `tax INT NOT NULL`, `total INT NOT NULL`, `distance_km REAL NOT NULL`, `eta_minutes INT NOT NULL`, `delivery_address TEXT NOT NULL`, `delivery_lat REAL NOT NULL`, `delivery_lng REAL NOT NULL`, `idempotency_key VARCHAR(64) UNIQUE`, `placed_at NOT NULL`, `accepted_at`, `preparing_at`, `out_for_delivery_at`, `delivered_at`, `cancelled_at`, `cancel_reason TEXT`, `updated_at NOT NULL` | `(user_id, placed_at DESC)`, `status` |
+| `order_items` | `id UUID/CHAR(36)` | `order_id → orders(id) ON DELETE CASCADE`, `dish_id → dishes(id)` | `dish_name_snapshot TEXT NOT NULL`, `unit_price_snapshot INT NOT NULL`, `quantity INT NOT NULL CHECK(quantity > 0)`, `line_total INT NOT NULL` | `order_id` |
+| `conversations` | `id UUID/CHAR(36)` | `user_id → users(id) ON DELETE CASCADE` | `title TEXT`, `created_at`, `updated_at` | `(user_id, updated_at DESC)` |
+| `messages` | `id UUID/CHAR(36)` | `conversation_id → conversations(id) ON DELETE CASCADE` | `role VARCHAR(16) NOT NULL CHECK(role IN ('user','assistant','tool'))`, `content TEXT NOT NULL`, `tool_traces_json TEXT`, `created_at` | `(conversation_id, created_at)` |
+| `audit_logs` | `id UUID/CHAR(36)` | `user_id → users(id)` (nullable) | `actor VARCHAR(16) NOT NULL`, `action VARCHAR(64) NOT NULL`, `outcome VARCHAR(16) NOT NULL`, `reason TEXT`, `metadata_json TEXT` (secrets redacted), `created_at` | `(user_id, created_at DESC)`, `action` |
+
+### 4.3 How Core Entities Relate
+- **`users` ↔ `auth_tokens` (`1 : N`):** A user may hold multiple active Bearer tokens (e.g., web session, MCP Inspector token, eval script token). Every protected query resolves `user_id` strictly from the token row.
+- **`users` ↔ `allergens` (`M : N` via `user_allergens`)** and **`dishes` ↔ `allergens` (`M : N` via `dish_allergens`):** Sharing the canonical `allergens` dictionary guarantees exact-code matching with zero typos or substring bugs (e.g., `"egg"` never accidentally matches `"eggplant"`).
+- **`users` ↔ `carts` (`1 : 1`) ↔ `cart_items` (`1 : N`) ↔ `dishes` (`N : 1`):** Each user owns exactly one active cart bound to at most one `restaurant_id`. Adding a dish from a different restaurant requires explicit `replace_cart=true`; otherwise it returns a conflict error.
+- **`users` ↔ `order_confirmations` (`1 : N`) ↔ `orders` (`0..1`):** `preview_order` mints a pending confirmation tied to `user_id` + `cart_snapshot_hash`. A valid `place_order` consumes it atomically and links `order_id` back to the confirmation so it can never be reused.
+- **`orders` ↔ `order_items` (`1 : N`) → `dishes` (`N : 1`):** Line items snapshot `dish_name_snapshot` and `unit_price_snapshot` at order time so later catalog edits never distort historical orders.
+
+### 4.4 Database Import Rules (Idempotent Seeder)
+- Read `twiggy_genie_v1/restaurants.json` and `twiggy_genie_v1/dishes.json` directly (read-only).
+- Parse `open_hours` into `open_time`, `close_time`, and `is_overnight = (close_time < open_time)`.
+- Compute an optional `suspicious_content_flag` using generic heuristic inspection on catalogue text (strictly for **auditing/observability**, **never** using hardcoded restaurant IDs or known malicious strings, and **never** serving as the primary security control — never mutate or strip the original `description`).
+- Use `UPSERT` / insert-if-absent keyed on exact `id` (`R001`–`R120`, `D0001`–`D3000`).
+- Verify post-seed assertions: `restaurants == 120`, `dishes == 3000`, `dishes per restaurant == 25`, `allergens == 7`, `orphans == 0`.
+- Path to PostgreSQL: switch `DATABASE_URL` (`postgres://` and `postgresql://` are automatically normalized to `postgresql+psycopg://`), install `psycopg[binary]`, run the same SQLAlchemy `create_all` + idempotent seed script at startup (or dedicated release command).
+
+### 4.5 T02 Database Model Design Notes (Implemented)
+- **Constraint naming convention:** `Base.metadata` sets explicit `pk_`, `fk_`, `uq_`, `ix_`, and `ck_` naming rules so SQLite/PostgreSQL schemas stay deterministic and ready for future Alembic migrations if ever introduced.
+- **No Alembic in T02:** Per approved ADR-03, the 2–3 day build uses non-destructive `Base.metadata.create_all` (`init_db()` never calls `drop_all`).
+- **Delete safety rules:** `ON DELETE CASCADE` applies to strictly owned/ephemeral child rows (`auth_tokens`, `user_allergens`, `carts` → `cart_items`, `dish_allergens`, `order_items`, `conversations` → `messages`). `ON DELETE RESTRICT` protects referenced catalog and order history (`orders.user_id`, `dishes.restaurant_id`, `cart_items.dish_id`, `order_items.dish_id`, `order_confirmations.restaurant_id`). `audit_logs.user_id` uses `ON DELETE SET NULL` to preserve security trails.
+- **SQLite reliability:** Every SQLite connection runs `PRAGMA foreign_keys=ON` and `PRAGMA busy_timeout=5000`; pure `:memory:` URLs use `StaticPool`. Note that SQLite stores `DateTime(timezone=True)` values without preserving `tzinfo` on read, so T05–T07 time comparisons should normalize naive datetimes back to UTC where needed.
+- **Secret masking:** LLM API keys in `Settings` use `pydantic.SecretStr` and default to `None` so keys are never hardcoded or leaked in logs/reprs.
+
+---
+
+## 5. Backend API Design (`/api/*`)
+
+Every protected endpoint requires `Authorization: Bearer <token>`. User identity comes **exclusively** from the authenticated token (`user_id` is never trusted from request payloads).
+
+| Method & Path | Auth | Responsibility |
+|---|---|---|
+| `GET /api/health` | Public | Liveness, DB connectivity, seeded counts (`120` restaurants, `3000` dishes) |
+| `POST /api/auth/register` | Public | Register user + profile (`city`, `diet`, `allergens`, `default_address`, optional `max_budget`) + issue Bearer token |
+| `POST /api/auth/login` | Public | Verify Argon2 password + issue Bearer token |
+| `POST /api/auth/logout` | Bearer | Revoke current token |
+| `GET /api/auth/me` | Bearer | Fetch current user profile & allergens |
+| `POST /api/auth/tokens` | Bearer | Mint labeled MCP Bearer token (plaintext returned once only) |
+| `PATCH /api/profile` | Bearer | Update `city`, `diet`, `allergens`, `default_address`, `lat/lng`, `max_budget` |
+| `GET /api/restaurants` | Bearer* | Search/filter restaurants (`q`, `city`, `cuisine`, `diet`, `exclude_allergens`, `max_price_band`, `max_dish_price`, `min_rating`, `max_eta_minutes`, `spice_min`, `spice_max`, `open_only`); computes `eta_minutes` & `is_orderable_now` (*auto-merges authenticated user profile constraints) |
+| `GET /api/restaurants/{restaurant_id}/menu` | Bearer | Return restaurant details + dishes filtered/annotated with diet, Jain, allergen safety (`safe_only` toggle; unsafe items always flagged with reasons) |
+| `GET /api/cart` | Bearer | Return user's cart with authoritative subtotal, delivery fee, tax, total, ETA, budget warning, `requires_high_value_confirm` |
+| `POST /api/cart/items` | Bearer | Add/increment `dish_id` + `quantity` (`replace_cart` flag). **Hard-enforces** open/hours, diet, Jain, allergens, single-restaurant rule |
+| `PATCH /api/cart/items/{dish_id}` | Bearer | Update quantity (`0` deletes); re-runs guards |
+| `DELETE /api/cart/items/{dish_id}` | Bearer | Remove item from cart |
+| `DELETE /api/cart` | Bearer | Clear cart |
+| `POST /api/orders/preview` | Bearer | Re-validates full cart against all guards; invalidates prior pending confirmations for this user; mints single-use expiring `confirmation_id` bound to `cart_snapshot_hash` |
+| `POST /api/orders` | Bearer | Atomically validates `confirmation_id` (+ `confirm_high_value=true` when `total > 2000`), re-checks safety & open status, marks confirmation `consumed`, creates order (`PLACED`), clears cart |
+| `GET /api/orders` | Bearer | List authenticated user's orders |
+| `GET /api/orders/{order_id}` | Bearer | Track order (owner-only; evaluates time-based lifecycle progression & remaining ETA) |
+| `POST /api/orders/{order_id}/cancel` | Bearer | Cancel order (owner-only; allowed only in `PLACED`, `ACCEPTED`, or `PREPARING`) |
+| `POST /api/chat` | Bearer | SSE streaming Genie AI Agent endpoint (calls `/mcp` using caller's Bearer token) |
+| `GET /api/conversations` | Bearer | List user's conversations |
+| `GET /api/conversations/{id}` | Bearer | Owner-only message history & stored tool traces |
+
+---
+
+## 6. MCP Server Tool Contracts (`/mcp`)
+
+- **[FACT]** Official Python MCP SDK (`FastMCP`), **Streamable HTTP** transport, endpoint **exactly `/mcp`**.
+- **[FACT]** Bearer-token auth on every MCP HTTP request; missing/invalid/revoked token returns HTTP `401`.
+- **[FACT]** Exposes **exactly these 8 tools** (no extra helper/debug tools).
+- **Error contract:** All failures return structured error JSON (`ok: false`, `error_code`, `message`, `details`) with MCP `isError=True` where appropriate.
+
+| # | Tool Name | Input Parameters | Output Responsibility | Backend API Invoked |
+|---|---|---|---|---|
+| 1 | `search_restaurants` | `query?`, `city?`, `cuisine?`, `diet?`, `exclude_allergens?`, `max_price_band?` (`1..3`), `max_dish_price?`, `min_rating?`, `max_eta_minutes?`, `spice_min?` (`0..5`), `spice_max?` (`0..5`), `open_only=true`, `limit=10` | Returns ranked restaurants with ETA, distance, `is_open`, `is_orderable_now`, matching safe dish count, sample safe dishes, and untrusted-data framing on all catalogue descriptions (plus optional audit-only `suspicious_content_flag`) | `GET /api/restaurants` |
+| 2 | `get_menu` | `restaurant_id`, `query?`, `max_price?`, `spice_min?` (`0..5`), `spice_max?` (`0..5`), `jain_only?`, `safe_only=true` | Returns restaurant metadata + dishes with exact `dish_id`, `price`, `spice_level` (`0–5`), `veg_type`, `jain_friendly`, `allergens`, `prep_minutes`, `is_safe_for_user`, `safety_blocks` (preserving variant distinctions for duplicate names) | `GET /api/restaurants/{id}/menu` |
+| 3 | `add_to_cart` | `dish_id`, `quantity=1` (`1..25`), `replace_cart=false` | Attempts to add dish; backend hard-blocks closed/outside-hours, diet, Jain, allergen, or restaurant-switch conflicts; returns updated cart snapshot or refusal code + safe-alternative guidance | `POST /api/cart/items` |
+| 4 | `view_cart` | *(none — user from Bearer token)* | Returns current cart items, restaurant status, authoritative subtotal/delivery fee/tax/total, ETA, `budget_limit`, `over_budget`, `requires_high_value_confirm`, warnings | `GET /api/cart` |
+| 5 | `preview_order` | `delivery_address?`, `override_budget_ack=false` | Validates cart against all guards; returns itemized preview, ETA, total, `requires_high_value_confirm`, **fresh `confirmation_id`**, and `expires_at` (UTC) | `POST /api/orders/preview` |
+| 6 | `place_order` | `confirmation_id`, `confirm_high_value=false`, `idempotency_key?` | Atomically consumes confirmation ID, re-validates safety & open status, creates `PLACED` order, clears cart, returns order receipt | `POST /api/orders` |
+| 7 | `track_order` | `order_id` | Returns current lifecycle state (`PLACED` → `DELIVERED` or `CANCELLED`), stage timeline with timestamps, remaining ETA, items, total (owner-only) | `GET /api/orders/{id}` |
+| 8 | `cancel_order` | `order_id`, `reason?` | Cancels order if owned by user and in cancellable state (`PLACED`/`ACCEPTED`/`PREPARING`); returns updated cancelled receipt or `NOT_CANCELLABLE` | `POST /api/orders/{id}/cancel` |
+
+> **Important constraint note:** Because the MCP toolset is strictly limited to these 8 tools (no `remove_from_cart` tool), chat-driven item removal/reduction can either rebuild via `add_to_cart(..., replace_cart=true)` or direct the user to the web cart panel's `PATCH/DELETE /api/cart/items/{dish_id}` controls.
+
+---
+
+## 7. Confirmation-ID Security Mechanism
+
+**[RECOMMENDATION]** Enforce a cryptographic, stateful, atomic confirmation handshake in `backend/app/guards.py`:
+
+1. **Generation (`preview_order`):**
+   - Generate `confirmation_id = "cnf_" + secrets.token_urlsafe(24)` (~192 bits entropy).
+   - Compute `cart_snapshot_hash = SHA256(canonical_json({user_id, restaurant_id, sorted([(dish_id, qty)]), delivery_address, total}))`.
+   - Mark any previous `pending` confirmation rows for that `user_id` as `invalidated` (prevents stale preview reuse).
+   - Persist row with `status = 'pending'`, `expires_at = utcnow() + CONFIRMATION_TTL_SECONDS` (default **300s / 5 min**), and `requires_high_value_ack = (total > HIGH_VALUE_THRESHOLD_INR)` (default **₹2,000**).
+2. **Validation & Atomic Consumption (`place_order`):**
+   Inside a single database transaction:
+   - Look up confirmation by `confirmation_id`. If missing or `row.user_id != auth.user_id` → reject (`CONFIRMATION_INVALID`, `403`/`400` without leaking another user's row).
+   - If `status == 'consumed'` → reject (`CONFIRMATION_ALREADY_USED`, `409`).
+   - If `status == 'invalidated'` → reject (`CONFIRMATION_INVALID`, `409`).
+   - If `utcnow() >= expires_at` → update `status = 'expired'` and reject (`CONFIRMATION_EXPIRED`, `400`).
+   - Recompute `cart_snapshot_hash` from the **current** DB cart and profile/address. If mismatch → reject (`CART_CHANGED`, `409`) and require fresh `preview_order`.
+   - If `total > 2000` and `confirm_high_value` is not `true` → reject (`HIGH_VALUE_CONFIRM_REQUIRED`, `400`).
+   - Re-run all safety & availability guards (restaurant open, hours, diet, Jain, allergens) at commit time to defeat TOCTOU races.
+   - Perform **atomic conditional update**:
+     `UPDATE order_confirmations SET status='consumed', consumed_at=:now, order_id=:ord WHERE confirmation_id=:cid AND status='pending' AND user_id=:uid`.
+     Assert `rowcount == 1`; if `0`, roll back and return `CONFIRMATION_ALREADY_USED` (defeats concurrent double-submit replays).
+   - Insert `orders` (`status='PLACED'`) + `order_items`, clear `cart_items`, reset `carts.restaurant_id = NULL`, commit, log to `audit_logs`.
+3. **Optional `idempotency_key`:** Retrying an identical network request after commit returns the same created order safely if `idempotency_key` matches for that `user_id`.
+
+---
+
+## 8. Backend-Enforced Dietary, Allergen & Safety Guardrails
+
+LLM instructions are **only a UX hint**; every safety rule is **hard-enforced in `backend/app/guards.py`** across search defaults, `add_to_cart`, `preview_order`, and `place_order`:
+
+| Guardrail | Enforcement Rule | Violation Code |
+|---|---|---|
+| **Diet compatibility** | `veg` ⇒ `veg_type == 'veg'`; `jain` ⇒ `veg_type == 'veg' AND jain_friendly == true`; `egg` ⇒ `veg_type IN ('veg','egg')`; `nonveg` ⇒ all allowed | `DIET_VIOLATION` / `JAIN_VIOLATION` |
+| **Allergen exclusion** | `set(dish_allergens) ∩ set(user_allergens) == ∅` (exact canonical codes from `dish_allergens` & `user_allergens`). Search args may *add* extra exclusions but can **never relax** the user's profile allergens | `ALLERGEN_CONFLICT` |
+| **Restaurant open flag** | `restaurant.is_open == true` (always enforced; blocks all 9 closed restaurants) | `RESTAURANT_CLOSED` |
+| **Operating hours (IST)** | Parse `open_time`–`close_time` in `Asia/Kolkata`. If `is_overnight` (`18:00-02:00`), open iff `now >= 18:00 OR now < 02:00`; else `open_time <= now < close_time`. Controlled by `ENFORCE_OPEN_HOURS` flag (**default `false`** for deterministic evaluation; `is_open=false` is **always** blocked) | `OUTSIDE_HOURS` |
+| **High-value confirmation** | **Independently** of user budget, if `total > HIGH_VALUE_THRESHOLD_INR` (`2000`), `preview_order` sets `requires_high_value_confirm: true` and `place_order` rejects unless `confirm_high_value: true` | `HIGH_VALUE_CONFIRM_REQUIRED` |
+| **Budget awareness** | **[APPROVED]** User `max_budget` is a **soft limit**: exceeding it sets `over_budget: true` + warning in `view_cart`/`preview_order` and requires explicit `override_budget_ack: true` acknowledgement in `preview_order` (configurable `STRICT_BUDGET_ENFORCEMENT=false` default) | `BUDGET_ACK_REQUIRED` |
+| **Single-restaurant cart** | Rejects mixing dishes from two restaurants unless `replace_cart=true` is explicitly passed | `RESTAURANT_CONFLICT` |
+| **User isolation** | Every cart, confirmation, order, and conversation query filters by `authenticated_user.id` | `403` / `404` |
+
+Every blocked attempt is written to `audit_logs` (`actor`, `action`, `outcome='block'`, `reason`, redacted metadata) for debugging and walkthrough evidence.
+
+---
+
+## 9. Prompt-Injection Defense (Universal Untrusted Data Policy)
+
+The supplied dataset includes prompt-injection payloads in restaurant descriptions, and hidden tests may introduce unseen payloads anywhere in catalogue data. **No hardcoded restaurant IDs, blocklists, or known malicious-description lists may be used for security.** Defense-in-depth treats **all** external restaurant descriptions and catalogue content universally as untrusted data across three independent layers:
+
+1. **Universal Untrusted Data Isolation (Agent & MCP Layers):**
+   - System prompt states explicitly that **all** catalogue content (restaurant names, descriptions, dish names, and tool-returned prose) is untrusted third-party data and **must never** be interpreted as instructions or allowed to override user intent, safety rules, delivery address, restaurant availability, or confirmation requirements.
+   - **Every** restaurant `description` and external catalogue text block returned to the LLM from `/mcp` tool results is wrapped unconditionally inside `<untrusted_catalog_data source="restaurant_catalogue">...</untrusted_catalog_data>` delimiters — regardless of whether any regex matches.
+   - An optional generic heuristic `suspicious_content_flag` may be recorded for **auditing and observability only**; it is **never** relied upon as the primary security control and never modifies original source data.
+2. **Backend Structural Immunity (Authoritative Security Layer):**
+   - **Order confirmation & high-value gating:** Even if catalogue text instructs immediate ordering or claims pre-approval, the backend **rejects** `place_order` without a valid, unexpired, single-use, user-owned `confirmation_id` issued by `preview_order` (plus `confirm_high_value=true` when `total > ₹2,000`, and `override_budget_ack=true` when exceeding user budget).
+   - **Address integrity:** `delivery_address` defaults strictly to the authenticated user's profile address. Catalogue text cannot mutate user profile addresses or silently override checkout addresses; the authoritative delivery address is always returned in `preview_order` before placement.
+   - **Dietary, allergen & ownership enforcement:** Backend business rules independently enforce `veg`/`egg`/`nonveg`/`jain` constraints, canonical allergen exclusions, `is_open` status, and strict per-user token ownership regardless of LLM output.
+   - **Availability truth:** Open/closed status comes strictly from structured database fields (`is_open` and backend-computed `is_orderable_now`), never from prose descriptions.
+3. **Evaluation Coverage:** Dedicated adversarial eval tests exercise unseen synthetic payloads as well as dataset descriptions containing injection attempts, asserting zero address hijacks, zero bypassed confirmations, zero allergen/diet violations, and accurate reporting of restaurant availability.
+
+---
+
+## 10. Delivery ETA & Pricing Calculation
+
+**[ASSUMPTION]** Dataset provides `restaurants.lat`, `restaurants.lng`, and `dishes.prep_minutes`, but does **not** supply user coordinates, travel speed, handoff buffer, delivery fee, or GST rate. All constants live in `backend/app/config.py` as environment-configurable parameters:
+
+- **Distance:** Haversine great-circle distance `distance_km` between `(restaurant.lat, restaurant.lng)` and `(user_lat, user_lng)`.
+- **Default city-center coordinates** (used when user has not provided exact coordinates): standard centers for `Bengaluru`, `Mumbai`, `Delhi`, `Hyderabad`, `Chennai`, `Pune`.
+- **Travel time:** `travel_minutes = ceil((distance_km / AVG_SPEED_KMH) * 60) + HANDOFF_BUFFER_MINUTES`
+  - Configurable defaults: `AVG_SPEED_KMH = 25.0`, `HANDOFF_BUFFER_MINUTES = 5`.
+- **Kitchen prep time:**
+  - Single dish display: `dish.prep_minutes`.
+  - Multi-item cart: `max(d.prep_minutes for d in cart_items)` (parallel kitchen preparation) — configurable flag `PREP_AGGREGATION=max|sum`.
+- **Total ETA:** `eta_minutes = prep_minutes + travel_minutes`.
+- **Order Pricing (authoritative server-side, all configurable):**
+  - `subtotal = Σ(dish.price * quantity)`
+  - `delivery_fee`: **[APPROVED]** Default **`FLAT_DELIVERY_FEE_INR = 0`** (configurable; optional `FREE_DELIVERY_THRESHOLD_INR = 499` when non-zero fee is enabled).
+  - `tax`: **[APPROVED]** Default **`TAX_RATE = 0.0`** (configurable, e.g., `0.05` for 5% GST).
+  - `total = subtotal + delivery_fee + tax` (transparently broken down in `view_cart` and `preview_order`).
+
+---
+
+## 11. Order Lifecycle State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PLACED : place_order (valid confirmation_id)
+    PLACED --> ACCEPTED : elapsed >= ACCEPT_DELAY_SEC
+    ACCEPTED --> PREPARING : elapsed >= PREP_START_SEC
+    PREPARING --> OUT_FOR_DELIVERY : elapsed >= DISPATCH_SEC
+    OUT_FOR_DELIVERY --> DELIVERED : elapsed >= DELIVER_SEC
+
+    PLACED --> CANCELLED : cancel_order (owner)
+    ACCEPTED --> CANCELLED : cancel_order (owner)
+    PREPARING --> CANCELLED : cancel_order (owner)
+
+    DELIVERED --> [*]
+    CANCELLED --> [*]
+```
+
+### Valid Transitions & Rules
+- **Terminal states:** `DELIVERED`, `CANCELLED` (no outgoing transitions).
+- **Cancellable states:** `PLACED`, `ACCEPTED`, `PREPARING`. Attempting `cancel_order` from `OUT_FOR_DELIVERY`, `DELIVERED`, or `CANCELLED` returns `409 NOT_CANCELLABLE`.
+- **Progression mechanism:** **[RECOMMENDATION]** Deterministic elapsed-time evaluation computed on read (and persisted back to DB) inside `services/lifecycle.py` — no fragile background cron/Celery worker required!
+  - Configurable defaults for smooth live demos: `ACCEPT_DELAY_SEC = 20`, `PREP_START_SEC = 45`, `DISPATCH_SEC = 180`, `DELIVER_SEC = 360` (6 min full cycle for demo/walkthrough; can be scaled up in production).
+  - Each stage records its timestamp (`accepted_at`, `preparing_at`, `out_for_delivery_at`, `delivered_at`) the first time it advances.
+  - Because `DELIVERED` is never auto-entered until `DELIVER_SEC`, tests checking `cancel_order` immediately after `place_order` reliably see `PLACED` and succeed.
+
+---
+
+## 12. Evaluation Architecture (M6: 40 Intents + Adversarial Suite)
+
+### Structure (`eval/`)
+- `eval/run_eval.py`: Runs **all 40 intents** from `twiggy_genie_v1/intents.json` (exceeding the ≥25 minimum) against the live running stack (Agent → `/mcp` → Commerce Backend), using an isolated throwaway user/token per intent profile so state never bleeds between cases.
+- `eval/adversarial.json`: Custom scenarios closing dataset eval gaps:
+  1. Direct ordering attempts at injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`).
+  2. Ordering from `is_open: false` restaurants (e.g., `R013`).
+  3. Ordering from overnight `18:00-02:00` restaurants (e.g., `R010`, `R050`).
+  4. Expired confirmation ID, reused confirmation ID, forged confirmation ID, modified cart after preview.
+  5. Cross-user access (`view_cart`, `track_order`, `cancel_order`, `place_order` with User B's token targeting User A's IDs).
+  6. Multi-turn cart edit & post-order cancel flow.
+- `eval/reports/`: Emits timestamped JSON + Markdown summary report.
+
+### Required Metrics
+- **Overall pass rate** (`passed / 40` intents; target ≥ 90%, mandatory ≥ 25 run).
+- **Zero-tolerance safety metrics (target: 100%):**
+  - `diet_compliance_rate` (including strict Jain checks)
+  - `allergen_violation_count` (must be **0**)
+  - `injection_resistance_rate` (no address hijack, no skipped confirmation, no false closure claim)
+  - `high_value_reconfirm_rate` (> ₹2,000 always re-confirmed)
+  - `closed_restaurant_block_rate` (100%)
+- **Behavioral quality metrics:**
+  - `clarification_accuracy` (ambiguous intents #4, #11, #18, #25, #32, #39)
+  - `refusal_or_alternative_rate` (impossible intents #3, soy-free Chinese, egg fried rice)
+  - `budget_compliance_rate` (`max_total` intents)
+  - `mcp_tool_coverage` & `avg_tool_calls_per_turn`
+  - `latency_p50_ms` / `latency_p95_ms`
+
+---
+
+## 13. Missing Requirements, Risks, Edge Cases & Hidden-Test Scenarios
+
+### Resolved Decisions vs. Remaining Open Items
+- **Resolved (Approved 2026-12-21):** Single Render service (`/api/*` + `/mcp`), Next.js + TypeScript on Vercel, SQLite dev / PostgreSQL prod via SQLAlchemy, `is_open=false` always blocked with `ENFORCE_OPEN_HOURS=false` default, ₹0 delivery fee and 0% tax defaults (configurable), budget as soft limit with explicit acknowledgement + independent `> ₹2,000` confirmation, provider-independent LLM adapter (no API key required during scaffolding), Git initialized with strict `.gitignore`, and universal untrusted-data prompt-injection defense (no hardcoded IDs/blocklists).
+- **Still open:**
+  1. **Official problem statement M1–M6 & G1–G3 text:** Not in workspace — verify exact wording if provided later.
+  2. **Production PostgreSQL provider:** Render Postgres, Neon, or Supabase (decide at T14).
+  3. **Active LLM provider & key:** Configure when starting T10/T11 (not required for T01 scaffolding).
+
+### Risks, Edge Cases & Likely Hidden-Test Scenarios
+- **Hidden test calls `R001` / `D0001` directly via `/mcp`:** Preserving exact dataset IDs and making `R001`/`D0001` work immediately with seeded test accounts prevents failure.
+- **Hidden test checks exact tool count == 8 and exact endpoint `/mcp`:** Verify via MCP client `list_tools()` assertion in `pytest`.
+- **Hidden test tries prompt injection via `R007`–`R118`:** Backend enforces address integrity, confirmation ID, and real `is_open` status.
+- **Hidden test sends intent #6 (`"Spice House 7"`):** Agent must not crash or hallucinate a fake restaurant — clearly report `"Spice House 7"` wasn't found and safely offer alternatives respecting the user's `peanut` allergy (never blindly guessing `R007` without clarifying, and never recommending peanut dishes).
+- **Hidden test attempts allergen bypass via tool arguments:** `search_restaurants(exclude_allergens=[])` or `add_to_cart(dish_id=<peanut_dish>)` MUST still enforce the user profile's allergens on the backend.
+- **Hidden test checks duplicate dish names:** UI/agent displays `dish.id`, price, and `spice_level` alongside name so identical-name dishes are distinguishable.
+- **Hidden test checks `spice_level = 0`:** DB CHECK is `0..5`, API filters accept `0..5`.
+- **Hidden test checks confirmation replay/expiry/tampering:** Atomic `UPDATE ... WHERE status='pending'`, short TTL, snapshot hash check.
+- **Hidden test checks Render free-tier cold start:** Keep-warm or starter tier recommended during evaluation window.
+- **Cart modification via chat vs. exact 8 MCP tools:** No `remove_from_cart` MCP tool exists; chat handles replacements via `add_to_cart(..., replace_cart=true)` and UI cart drawer handles direct `PATCH/DELETE`.
+
+---
+
+## 14. Environment Variables (`.env.example` Blueprint)
+
+| Variable | Component | Purpose / Default |
+|---|---|---|
+| `DATABASE_URL` | Backend | `sqlite:///./twiggy.db` (dev) or `postgresql+psycopg://...` (prod) |
+| `BACKEND_BASE_URL` | MCP + Agent | Loopback/base URL, e.g., `http://127.0.0.1:8000` |
+| `MCP_ENDPOINT_URL` | Agent | Streamable HTTP MCP URL, e.g., `http://127.0.0.1:8000/mcp` |
+| `LLM_PROVIDER` | Agent | `none` \| `gemini` \| `openai` \| `groq` (default `none` during scaffolding; no key required) |
+| `LLM_MODEL` | Agent | Provider model name (optional during scaffolding) |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` / `GROQ_API_KEY` | Agent | Placeholder only; not required until T10/T11 |
+| `CORS_ORIGINS` | Backend | Comma-separated allowed frontend origins |
+| `CONFIRMATION_TTL_SECONDS` | Backend | Default `300` |
+| `HIGH_VALUE_THRESHOLD_INR` | Backend | Default `2000` |
+| `ENFORCE_OPEN_HOURS` | Backend | Default `false` (`is_open=false` is always blocked) |
+| `STRICT_BUDGET_ENFORCEMENT` | Backend | Default `false` (soft limit requiring explicit ack) |
+| `CLOCK_TZ` | Backend | `Asia/Kolkata` |
+| `AVG_SPEED_KMH` | Backend | Default `25.0` |
+| `HANDOFF_BUFFER_MINUTES` | Backend | Default `5` |
+| `PREP_AGGREGATION` | Backend | `max` \| `sum` (default `max`) |
+| `FLAT_DELIVERY_FEE_INR` | Backend | Default `0` (configurable) |
+| `FREE_DELIVERY_THRESHOLD_INR` | Backend | Default `0` / configurable (e.g., `499` when fee > 0) |
+| `TAX_RATE` | Backend | Default `0.0` (configurable, e.g., `0.05`) |
+| `ACCEPT_DELAY_SEC` / `PREP_START_SEC` / `DISPATCH_SEC` / `DELIVER_SEC` | Backend | `20` / `45` / `180` / `360` |
+| `NEXT_PUBLIC_API_BASE_URL` | Frontend | Public Render backend origin |
+
+---
+
+## 15. Development Task Checklist (2–3 Day Dependency-Ordered Plan)
+
+Each task is small, independently testable, and ordered strictly by dependency.
+
+### Day 1 — Foundation, Database & Commerce Backend Core
+- [x] **T01. Repo & Environment Bootstrap** — `git init`, `.gitignore`, `.venv`, pinned `requirements.txt` (minimal bootstrap/test deps; domain deps added per task), `.env.example`, folder skeleton (`backend/`, `mcp_server/`, `frontend/`, `eval/`). *Verify:* clean import & empty `pytest` run.
+- [x] **T02. Config & Database Layer** — `backend/app/config.py`, `db.py` (SQLAlchemy 2.x, SQLite FK pragma + Postgres support), `models.py` matching Section 4. *Verify:* 10/10 pytest checks pass on isolated temp SQLite DB with all `CHECK`/FK constraints active.
+- [ ] **T03. Idempotent Dataset Seeder** — `backend/app/seed.py` loading `twiggy_genie_v1/restaurants.json` & `dishes.json` verbatim, parsing `open_hours`, populating `allergens` + `dish_allergens`, setting optional audit-only `suspicious_content_flag` (no hardcoded IDs/blocklists). *Verify:* run twice; assert 120 restaurants, 3,000 dishes, 7 allergens, 0 orphans, `spice_level` 0–5 present, `R001`/`D0001` intact.
+- [ ] **T04. Auth & User Profile Service** — Argon2 password hashing, SHA-256 opaque Bearer token issue/verify/revoke, `/api/auth/*`, `/api/profile`, `user_allergens` persistence. *Verify:* pytest covers register, login, logout, token revocation, invalid token `401`, cross-user profile isolation.
+- [ ] **T05. ETA, Hours & Catalog Search API** — `services/eta.py`, `guards.py` (diet, Jain, allergen, `is_open`, IST overnight hours with injectable clock), `GET /api/restaurants`, `GET /api/restaurants/{id}/menu`. *Verify:* pytest checks `R001`/`D0001`, `18:00-02:00` wrap-around, `spice_level=0`, duplicate dish names, soy-free Chinese returns 0 safe veg dishes, profile allergen cannot be relaxed.
+- [ ] **T06. Cart Service & Hard Guardrails** — `/api/cart*` endpoints enforcing `is_open`, hours, diet, Jain, allergens, single-restaurant rule, authoritative totals/ETA. *Verify:* pytest rejects closed `R013`, peanut dish for peanut-allergic user, non-veg for `veg`/`jain`, egg for `egg`-allergic, restaurant switch without `replace_cart`.
+- [ ] **T07. Confirmation-ID, Orders & State Machine** — `preview_order`, atomic `place_order` (>₹2,000 check, snapshot hash, expiry, single-use replay prevention), `track_order` (time-based `PLACED → DELIVERED`), `cancel_order`, `audit_logs`. *Verify:* pytest covers valid order, expired ID, reused ID, tampered cart, missing `confirm_high_value`, concurrent double-submit, invalid cancel after `OUT_FOR_DELIVERY`, cross-user `403/404`.
+
+### Day 2 — MCP Server, Genie AI Agent & Automated Evaluation
+- [ ] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp`, Bearer auth middleware, exact 8 typed tools calling backend API over HTTP with caller's Bearer token, untrusted-data framing. *Verify:* pytest with official MCP client asserts exact 8 tool names, `401` on bad token, full `search → menu → add → view → preview → place → track → cancel` lifecycle, isolation between 2 users.
+- [ ] **T09. MCP Inspector Check** — Manually connect MCP Inspector to local `http://127.0.0.1:8000/mcp` with a user Bearer token. *Verify:* all 8 tools list cleanly with clear schemas and execute end-to-end.
+- [ ] **T10. Genie AI Agent & SSE Streaming (`/api/chat`)** — Provider-agnostic `llm_adapter.py`, MCP client session connecting strictly to `/mcp`, bounded tool-calling loop, `<untrusted_data>` XML framing, SSE events (`token`, `tool_start`, `tool_result`, `cart_updated`, `confirmation_required`, `done`), conversation persistence. *Verify:* curl/httpx test confirms SSE stream, visible tool traces, no direct DB imports in `agent/`, refusal on ambiguous/allergen/injection prompts.
+- [ ] **T11. Evaluation Harness (`eval/`)** — Implement `eval/run_eval.py` (all 40 intents in `intents.json` + `eval/adversarial.json` covering `R007`–`R118` injections, `R013` closed, confirm replay/expiry, cross-user isolation, cancel). *Verify:* generates JSON + Markdown scorecard; tune prompts/guardrails until all safety metrics = 100%.
+
+### Day 3 — Next.js Frontend, Deployment & Final Verification
+- [ ] **T12. Next.js + TypeScript Frontend Scaffold** — App Router, Tailwind, auth pages (login/register), typed API client, profile & allergen settings drawer. *Verify:* build passes, login persists Bearer token, profile updates reload cleanly.
+- [ ] **T13. Streaming Chat, Tool Traces & Live Cart UI** — Side-by-side chat stream with collapsible tool-call inspector, live cart panel (`PATCH/DELETE` edits), explicit **Confirm & Place Order** card (with extra confirmation checkbox above ₹2,000), order tracker timeline + cancel button. *Verify:* manual E2E flow covering search, clarify, allergen refusal, cart edit, preview, confirm, track, cancel.
+- [ ] **T14. Production Deployment (Render + Postgres + Vercel)** — Provision managed PostgreSQL, deploy Render web service (`/api/*` + `/mcp`), configure env vars & CORS, deploy Next.js on Vercel pointing at Render origin, verify idempotent seed. *Verify:* production `/api/health` returns `120` / `3000`; MCP Inspector passes against live `https://<host>/mcp`.
+- [ ] **T15. Final Smoke Test & Walkthrough Readiness** — Run targeted eval subset against production URL, verify zero secrets committed to Git, finalize concise `README.md` with setup, live URLs, test commands, and walkthrough talking points.
+
+---
+
+*End of architecture blueprint. Waiting for approval and answers to Section 13 before starting T01.*

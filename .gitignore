@@ -1,0 +1,57 @@
+# Environment & secrets (never commit real secrets)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+secrets/
+
+# Databases
+*.db
+*.sqlite
+*.sqlite3
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Python virtual environments & caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Next.js / Vercel
+node_modules/
+.next/
+out/
+dist/
+.vercel/
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# Generated evaluation outputs (keep folder via .gitkeep)
+eval/reports/*.json
+eval/reports/*.md
+
+# Logs, OS & editor files
+*.log
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Raw downloaded archives (extracted dataset lives in twiggy_genie_v1/)
+*.zip

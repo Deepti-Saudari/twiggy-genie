@@ -1,0 +1,167 @@
+"""Central application configuration loaded safely from environment variables.
+
+Uses ``pydantic-settings`` so values come from process environment variables
+or a local ``.env`` file without hardcoding secrets or API keys.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import SecretStr, field_validator, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Typed runtime settings shared across backend, MCP server, and agent."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    # --- Application & Environment ---
+    app_env: Literal["development", "test", "production"] = "development"
+    app_host: str = "127.0.0.1"
+    app_port: int = 8000
+    cors_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+
+    # --- Database (SQLite locally; PostgreSQL in production) ---
+    database_url: str = "sqlite:///./twiggy.db"
+    sql_echo: bool = False
+
+    # --- Service URLs (single Render service hosts API + /mcp) ---
+    backend_base_url: str = "http://127.0.0.1:8000"
+    mcp_endpoint_url: str = "http://127.0.0.1:8000/mcp"
+
+    # --- Dataset Source (read-only) ---
+    dataset_dir: str = "twiggy_genie_v1"
+
+    # --- LLM Provider (optional; no API key required during scaffolding) ---
+    llm_provider: Literal["none", "gemini", "openai", "groq"] = "none"
+    llm_model: str = ""
+    gemini_api_key: SecretStr | None = None
+    openai_api_key: SecretStr | None = None
+    groq_api_key: SecretStr | None = None
+
+    # --- Security, Guardrails & Order Policy ---
+    confirmation_ttl_seconds: int = 300
+    high_value_threshold_inr: int = 2000
+    enforce_open_hours: bool = False
+    strict_budget_enforcement: bool = False
+    clock_tz: str = "Asia/Kolkata"
+
+    # --- Delivery ETA Assumptions (configurable) ---
+    avg_speed_kmh: float = 25.0
+    handoff_buffer_minutes: int = 5
+    prep_aggregation: Literal["max", "sum"] = "max"
+
+    # --- Pricing Defaults (start at zero; configurable) ---
+    flat_delivery_fee_inr: int = 0
+    free_delivery_threshold_inr: int = 0
+    tax_rate: float = 0.0
+
+    # --- Order Lifecycle Simulation Delays (seconds) ---
+    accept_delay_sec: int = 20
+    prep_start_sec: int = 45
+    dispatch_sec: int = 180
+    deliver_sec: int = 360
+
+    @field_validator("database_url")
+    @classmethod
+    def normalize_database_url(cls, value: str) -> str:
+        """Normalize legacy ``postgres://`` / ``postgresql://`` URLs for psycopg 3."""
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("DATABASE_URL must not be empty.")
+        if cleaned.startswith("postgres://"):
+            return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+        if cleaned.startswith("postgresql://"):
+            return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+        return cleaned
+
+    @field_validator("clock_tz")
+    @classmethod
+    def validate_timezone(cls, value: str) -> str:
+        """Ensure configured timezone is a valid IANA timezone name."""
+        try:
+            ZoneInfo(value)
+        except ZoneInfoNotFoundError as exc:
+            raise ValueError(f"Invalid CLOCK_TZ timezone: {value!r}") from exc
+        return value
+
+    @field_validator("confirmation_ttl_seconds", "high_value_threshold_inr")
+    @classmethod
+    def validate_positive_ints(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Value must be strictly positive.")
+        return value
+
+    @field_validator("avg_speed_kmh")
+    @classmethod
+    def validate_speed(cls, value: float) -> float:
+        if value <= 0:
+            raise ValueError("AVG_SPEED_KMH must be greater than zero.")
+        return value
+
+    @field_validator(
+        "handoff_buffer_minutes",
+        "flat_delivery_fee_inr",
+        "free_delivery_threshold_inr",
+        "accept_delay_sec",
+        "prep_start_sec",
+        "dispatch_sec",
+        "deliver_sec",
+    )
+    @classmethod
+    def validate_non_negative_ints(cls, value: int) -> int:
+        if value < 0:
+            raise ValueError("Value must be zero or greater.")
+        return value
+
+    @field_validator("tax_rate")
+    @classmethod
+    def validate_tax_rate(cls, value: float) -> float:
+        if not (0.0 <= value <= 1.0):
+            raise ValueError("TAX_RATE must be between 0.0 and 1.0.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_lifecycle_order(self) -> "Settings":
+        """Ensure simulated order status thresholds are monotonically non-decreasing."""
+        if not (
+            self.accept_delay_sec
+            <= self.prep_start_sec
+            <= self.dispatch_sec
+            <= self.deliver_sec
+        ):
+            raise ValueError(
+                "Order lifecycle delays must satisfy "
+                "accept_delay_sec <= prep_start_sec <= dispatch_sec <= deliver_sec."
+            )
+        return self
+
+    @property
+    def is_sqlite(self) -> bool:
+        """Return True when the configured database uses SQLite."""
+        return self.database_url.startswith("sqlite")
+
+    @property
+    def timezone(self) -> ZoneInfo:
+        """Return the configured IANA ZoneInfo instance."""
+        return ZoneInfo(self.clock_tz)
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        """Parse comma-separated CORS origins into a clean list."""
+        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings singleton loaded from env / ``.env``."""
+    return Settings()
