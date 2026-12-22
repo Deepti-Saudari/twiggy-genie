@@ -60,3 +60,26 @@ def get_auth_context(
 def get_current_user(auth: AuthContext = Depends(get_auth_context)) -> User:
     """Return the authenticated User instance derived from the Bearer token."""
     return auth.user
+
+
+def get_optional_current_user(
+    authorization: str | None = Header(default=None),
+    session: Session = Depends(get_db),
+) -> User | None:
+    """Return the authenticated User when a Bearer header is supplied, else None.
+
+    If an Authorization header IS provided but malformed, invalid, expired, or
+    revoked, fail closed with HTTP 401 rather than silently downgrading to anonymous.
+    """
+    if authorization is None:
+        return None
+    raw_token = extract_bearer_token(authorization)
+    try:
+        user, _ = verify_bearer_token(session, raw_token)
+    except InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers=_BEARER_HEADERS,
+        ) from exc
+    return user

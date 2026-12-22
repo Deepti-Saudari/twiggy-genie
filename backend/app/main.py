@@ -10,6 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.app.config import get_settings
 from backend.app.db import init_db
 from backend.app.routers.auth import router as auth_router
+from backend.app.routers.catalog import router as catalog_router
 from backend.app.routers.profile import router as profile_router
 
 
@@ -38,6 +39,7 @@ def create_app() -> FastAPI:
     )
     application.include_router(auth_router)
     application.include_router(profile_router)
+    application.include_router(catalog_router)
     return application
 
 
