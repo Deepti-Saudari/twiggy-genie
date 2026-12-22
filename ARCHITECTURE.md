@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T05 complete; ready for T06 (Cart Service & Hard Guardrails).  
+> **Status:** Approved architecture — T01–T06 complete; ready for T07 (Confirmation-ID, Orders & State Machine).  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -267,11 +267,11 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 | `GET /api/restaurants/{restaurant_id}` | Optional Bearer | Public restaurant details (`404` if unknown), verbatim description, dish stats, `availability`, and `delivery_eta` |
 | `GET /api/restaurants/{restaurant_id}/menu` | Optional Bearer | Paginated menu (`q`, `veg_type`, `diet`, `jain_only`, `exclude_allergens`, `spice_min`/`spice_max`, `min_price`/`max_price`, `safe_only`, `limit`, `offset`); preserves repeated dish names & flags `is_safe_for_user` / `safety_blocks` when authenticated |
 | `GET /api/dishes/{dish_id}` | Optional Bearer | Single dish detail (`404` if unknown), structured allergens, restaurant availability, and dish-specific `delivery_eta` |
-| `GET /api/cart` | Bearer | Return user's cart with authoritative subtotal, delivery fee, tax, total, ETA, budget warning, `requires_high_value_confirm` |
-| `POST /api/cart/items` | Bearer | Add/increment `dish_id` + `quantity` (`replace_cart` flag). **Hard-enforces** open/hours, diet, Jain, allergens, single-restaurant rule |
-| `PATCH /api/cart/items/{dish_id}` | Bearer | Update quantity (`0` deletes); re-runs guards |
-| `DELETE /api/cart/items/{dish_id}` | Bearer | Remove item from cart |
-| `DELETE /api/cart` | Bearer | Clear cart |
+| `GET /api/cart` | Bearer | Return authenticated user's cart with authoritative `Decimal`-calculated `item_count` and `subtotal` (no fees/tax/checkout in T06) |
+| `POST /api/cart/items` | Bearer | Add/consolidate `dish_id` + `quantity` (`1–50`, optional `replace_cart`). **Hard-enforces** open/hours (T05), diet, Jain, allergens, single-restaurant rule |
+| `PATCH /api/cart/items/{item_id}` | Bearer | Update quantity (`1–50`) strictly for caller-owned item; re-runs availability, diet, and allergen guardrails |
+| `DELETE /api/cart/items/{item_id}` | Bearer | Remove caller-owned item (`404` if missing or another user's item); clears `restaurant_id` when empty |
+| `DELETE /api/cart` | Bearer | Clear authenticated user's cart (idempotent) |
 | `POST /api/orders/preview` | Bearer | Re-validates full cart against all guards; invalidates prior pending confirmations for this user; mints single-use expiring `confirmation_id` bound to `cart_snapshot_hash` |
 | `POST /api/orders` | Bearer | Atomically validates `confirmation_id` (+ `confirm_high_value=true` when `total > 2000`), re-checks safety & open status, marks confirmation `consumed`, creates order (`PLACED`), clears cart |
 | `GET /api/orders` | Bearer | List authenticated user's orders |
@@ -298,6 +298,21 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 - **Public data & untrusted-data handling:** Internal fields (`suspicious_content_flag`, `password_hash`, `token_hash`, `audit_logs`) are never exposed in catalog responses. Original restaurant `description` text is preserved verbatim and never executed.
 - **ETA calculation (`services/eta.py`):** Uses Haversine distance (`R=6371.0` km, displayed rounded to `1` decimal place), `travel_minutes = ceil((distance_km / AVG_SPEED_KMH) * 60) + HANDOFF_BUFFER_MINUTES` (defaults `25.0` km/h, `5` min buffer), and separates `prep_minutes`, `travel_minutes`, and `total_eta_minutes`. Coordinate precedence: `request` → `profile` → `city_center_fallback` (explicitly labeled for the 6 dataset cities) → `unavailable` (returns `None` for travel/total ETA instead of inventing times). Restaurant-level ETA uses correlated `MIN(prep_minutes)`.
 - **Opening hours (`services/hours.py`):** Converts timestamps into `CLOCK_TZ` (`Asia/Kolkata`). Handles normal windows (`10:00-23:00`), overnight windows (`18:00-02:00` where `close < open`), and malformed strings safely (`within_open_hours=None`; fails closed when `ENFORCE_OPEN_HOURS=true`). `is_open=false` always reports `is_orderable_now=false` (`RESTAURANT_CLOSED`), even when `ENFORCE_OPEN_HOURS=false` (default preserved). Accepts injectable `now` for deterministic tests.
+
+### 5.3 T06 Cart Service & Hard Guardrails Notes (Implemented)
+- **Code layout:** `backend/app/services/guards.py` (reusable server-enforced rules), `backend/app/cart_schemas.py` (Pydantic v2 DTOs), `backend/app/services/cart.py` (transactional cart logic + redacted audit logs), `backend/app/routers/cart.py` (thin FastAPI routes).
+- **Endpoints & auth:** All 5 cart routes (`GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/{item_id}`, `DELETE /api/cart/items/{item_id}`, `DELETE /api/cart`) require valid Bearer auth. Ownership resolves strictly from the token; `item_id` lookups scope to the caller's cart and return `404` for unknown or other users' items. Request bodies use `extra="forbid"` to reject spoofed `user_id`, `price`, `subtotal`, `diet`, or `allergens` fields (`422`).
+- **Quantity limits & consolidation:** Positive integers `1..50` (`MAX_CART_ITEM_QUANTITY`, matching the DB CHECK constraint). Adding the same dish consolidates into the existing `CartItem` row (rejecting totals > `50` with `QUANTITY_LIMIT_EXCEEDED`). `PATCH` rejects `0`, negative, and `> 50`.
+- **Pricing (T06 scope):** Uses `Decimal` over authoritative integer database `dishes.price` values (`unit_price`, `item_subtotal`, `subtotal`, `item_count`). No delivery fees, taxes, payments, order creation, or checkout logic live in T06 (deferred to T07). No price snapshot column on `CartItem`; snapshots belong on `OrderItem`.
+- **Single-restaurant cart & atomic replace:** Mixing restaurants raises `409 RESTAURANT_CONFLICT` unless `replace_cart=true` is passed. All availability, diet, and allergen checks run **before** clearing the previous restaurant's items inside the same transaction, so a failed switch never wipes the existing cart.
+- **Hard dietary & allergen guardrails (`services/guards.py`):**
+  - `ALLERGEN_CONFLICT` (`403`): exact canonical code intersection between `user_allergens` and `dish_allergens` (never relies on dish descriptions or LLM text).
+  - `DIET_VIOLATION` (`403`): `veg` allows `veg` only; `eggetarian` (DB `'egg'`) allows `veg` & `egg`; `nonveg` allows all three (still subject to allergens).
+  - `JAIN_VIOLATION` (`403`): requires `veg_type == 'veg'` **and** `jain_friendly is True`; rejects everything else conservatively.
+  - **Fail-closed:** Missing/malformed structured allergen or diet metadata rejects (`ALLERGEN_DATA_MISSING`, `ALLERGEN_DATA_INVALID`, `DIET_DATA_INVALID`).
+  - **Availability:** Reuses T05's `evaluate_restaurant_status()` directly (`409 RESTAURANT_CLOSED`, `OUTSIDE_OPEN_HOURS`, `INVALID_OPEN_HOURS`).
+- **Jain compliance limitation:** The dataset supplies only a boolean `jain_friendly` flag without full ingredient lists or kitchen cross-contamination metadata. The backend enforces the structured flag conservatively, but cannot independently verify root vegetables, onion/garlic, or preparation cross-contamination.
+- **Known limitations:** No row-level optimistic locking on concurrent multi-tab cart writes beyond SQLite `busy_timeout`; updating a user's profile to add an allergy blocks future `add`/`patch` mutations, while full checkout re-verification occurs in T07.
 
 ---
 
@@ -525,7 +540,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [x] **T03. Idempotent Dataset Seeder** — `backend/app/seed.py` loading `twiggy_genie_v1/restaurants.json` & `dishes.json` verbatim, parsing `open_hours`, populating `allergens` + `dish_allergens`, setting optional audit-only `suspicious_content_flag` (no hardcoded IDs/blocklists). *Verify:* 24/24 pytest checks pass (`test_database.py` + `test_seed.py`), idempotent CLI re-run verified on isolated temp DB (`120` restaurants, `3,000` dishes, `7` allergens, `3,133` links).
 - [x] **T04. Auth & User Profile Service** — Argon2id password hashing, SHA-256 opaque Bearer token issue/verify/revoke/expiry, `/api/auth/*`, `/api/profile`, `POST /api/eval/token`, strict allergen/diet validation, redacted audit logs. *Verify:* 36/36 pytest checks pass (`test_auth.py` + `test_database.py` + `test_seed.py`), covering all 4 diets (`veg`, `jain`, `eggetarian`→`egg`, `nonveg`), isolation, expiry, revocation, and hash-only storage.
 - [x] **T05. ETA, Hours & Catalog Search API** — `services/eta.py`, `services/hours.py`, `services/catalog.py`, `catalog_schemas.py`, `routers/catalog.py` (`GET /api/restaurants`, `GET /api/restaurants/{id}`, `GET /api/restaurants/{id}/menu`, `GET /api/dishes/{id}`), optional Bearer auth with strict profile safety baseline. *Verify:* 45/45 pytest checks pass (`test_catalog.py` + `test_auth.py` + `test_database.py` + `test_seed.py`).
-- [ ] **T06. Cart Service & Hard Guardrails** — `/api/cart*` endpoints enforcing `is_open`, hours, diet, Jain, allergens, single-restaurant rule, authoritative totals/ETA. *Verify:* pytest rejects closed `R013`, peanut dish for peanut-allergic user, non-veg for `veg`/`jain`, egg for `egg`-allergic, restaurant switch without `replace_cart`.
+- [x] **T06. Cart Service & Hard Guardrails** — `services/guards.py`, `services/cart.py`, `cart_schemas.py`, `routers/cart.py` (`/api/cart*`), `Decimal` totals, consolidation, `1–50` qty limits, single-restaurant atomic replace, strict diet/Jain/allergen/availability enforcement reusing T05, redacted audit logs. *Verify:* 53/53 pytest checks pass (`test_cart.py` + T01–T05 tests).
 - [ ] **T07. Confirmation-ID, Orders & State Machine** — `preview_order`, atomic `place_order` (>₹2,000 check, snapshot hash, expiry, single-use replay prevention), `track_order` (time-based `PLACED → DELIVERED`), `cancel_order`, `audit_logs`. *Verify:* pytest covers valid order, expired ID, reused ID, tampered cart, missing `confirm_high_value`, concurrent double-submit, invalid cancel after `OUT_FOR_DELIVERY`, cross-user `403/404`.
 
 ### Day 2 — MCP Server, Genie AI Agent & Automated Evaluation
