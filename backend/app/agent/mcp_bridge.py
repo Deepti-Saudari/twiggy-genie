@@ -59,8 +59,12 @@ def _parse_call_result(tool_name: str, result: Any) -> MCPToolResult:
         raw_text = ""
         if content:
             raw_text = str(getattr(content[0], "text", "") or "")
+        candidate = raw_text
+        prefix = f"Error executing tool {tool_name}: "
+        if is_error and candidate.startswith(prefix):
+            candidate = candidate[len(prefix) :]
         try:
-            parsed = json.loads(raw_text) if raw_text else {}
+            parsed = json.loads(candidate) if candidate else {}
             data = parsed if isinstance(parsed, dict) else {"value": parsed}
         except ValueError:
             data = {"message": raw_text or "Tool returned no content."}

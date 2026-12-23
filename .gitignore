@@ -47,6 +47,8 @@ yarn-error.log*
 # Generated evaluation outputs (keep folder via .gitkeep)
 eval/reports/*.json
 eval/reports/*.md
+evaluation/reports/*.json
+evaluation/reports/*.md
 
 # Logs, OS & editor files
 *.log

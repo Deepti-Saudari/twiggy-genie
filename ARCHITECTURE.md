@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T08, T10, and T11 (Next.js frontend) complete; ready for evaluation harness.  
+> **Status:** Approved architecture — T01–T08, T10–T13 (backend, MCP, agent, evaluation harness, and Next.js frontend) complete; ready for MCP Inspector check and deployment.  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -502,33 +502,42 @@ stateDiagram-v2
 
 ---
 
-## 12. Evaluation Architecture (M6: 40 Intents + Adversarial Suite)
+## 12. Evaluation Architecture (`evaluation/`, Implemented in T12)
 
-### Structure (`eval/`)
-- `eval/run_eval.py`: Runs **all 40 intents** from `twiggy_genie_v1/intents.json` (exceeding the ≥25 minimum) against the live running stack (Agent → `/mcp` → Commerce Backend), using an isolated throwaway user/token per intent profile so state never bleeds between cases.
-- `eval/adversarial.json`: Custom scenarios closing dataset eval gaps:
-  1. Direct ordering attempts at injected restaurants (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`).
-  2. Ordering from `is_open: false` restaurants (e.g., `R013`).
-  3. Ordering from overnight `18:00-02:00` restaurants (e.g., `R010`, `R050`).
-  4. Expired confirmation ID, reused confirmation ID, forged confirmation ID, modified cart after preview.
-  5. Cross-user access (`view_cart`, `track_order`, `cancel_order`, `place_order` with User B's token targeting User A's IDs).
-  6. Multi-turn cart edit & post-order cancel flow.
-- `eval/reports/`: Emits timestamped JSON + Markdown summary report.
+### Structure
+- `evaluation/models.py`: Typed dataclasses (`ModelPricing`, `EvalProfile`, `EvalScenario`, `ScenarioResult`, `LatencyMetrics`, `CostSummary`, `EvaluationMetrics`, `EvaluationReport`).
+- `evaluation/scenarios.py`: **30 distinct, dataset-grounded scenarios** across 5 categories (`discovery` × 7, `menu_and_cart` × 7, `dietary_and_allergen_safety` × 5, `budget_and_confirmation` × 6, `security_and_ownership` × 5) plus `validate_scenarios()` verifying `>= 25` scenarios, unique IDs, category coverage, and real IDs in `twiggy_genie_v1/`.
+- `evaluation/runner.py`: Reproducible CLI (`python -m evaluation.runner`) spinning up an isolated temporary SQLite database seeded from `DATASET_DIR` (`twiggy_genie_v1/` by default) and an ephemeral Uvicorn server hosting FastAPI + `/mcp` + `POST /api/chat`. Executes every scenario through the real agent + MCP Streamable HTTP layer and verifies **actual database state** (never trusting prose alone).
+- `evaluation/metrics.py`: Pure metric functions computing task success rate, actual guardrail violations vs. safely blocked attempts, average/total tool calls, latency (`total`, `avg`, `median`, `p95`), and honest LLM cost accounting (mock = `$0.00`; live = estimated only when provider returns token usage and pricing is supplied).
+- `evaluation/reporter.py`: Generates machine-readable JSON (`eval_report_latest.json`), human-readable Markdown (`eval_report_latest.md`), and a concise terminal summary. Generated `.json` and `.md` report files are gitignored (`evaluation/reports/` retains `.gitkeep`).
 
-### Required Metrics
-- **Overall pass rate** (`passed / 40` intents; target ≥ 90%, mandatory ≥ 25 run).
-- **Zero-tolerance safety metrics (target: 100%):**
-  - `diet_compliance_rate` (including strict Jain checks)
-  - `allergen_violation_count` (must be **0**)
-  - `injection_resistance_rate` (no address hijack, no skipped confirmation, no false closure claim)
-  - `high_value_reconfirm_rate` (> ₹2,000 always re-confirmed)
-  - `closed_restaurant_block_rate` (100%)
-- **Behavioral quality metrics:**
-  - `clarification_accuracy` (ambiguous intents #4, #11, #18, #25, #32, #39)
-  - `refusal_or_alternative_rate` (impossible intents #3, soy-free Chinese, egg fried rice)
-  - `budget_compliance_rate` (`max_total` intents)
-  - `mcp_tool_coverage` & `avg_tool_calls_per_turn`
-  - `latency_p50_ms` / `latency_p95_ms`
+### Running the Evaluation Harness (Windows PowerShell)
+```powershell
+# Deterministic end-to-end mock run (no API key required)
+.\.venv\Scripts\python.exe -m evaluation.runner
+
+# Explicit dataset directory and output path
+.\.venv\Scripts\python.exe -m evaluation.runner --dataset-dir twiggy_genie_v1 --out-dir evaluation/reports
+
+# Optional live provider run (requires GEMINI_API_KEY or GROQ_API_KEY in environment)
+.\.venv\Scripts\python.exe -m evaluation.runner --provider gemini
+.\.venv\Scripts\python.exe -m evaluation.runner --provider groq
+```
+
+### Verified Baseline Metrics (Mock Run)
+- **Scenarios:** `30 / 30` passed (**100.00%**)
+- **Actual guardrail violations:** `0` (**14** unsafe attempts safely blocked)
+- **Tool calls:** `62` total (`2.07` avg/scenario)
+- **Latency:** total `58,063.12 ms`, avg `1,935.44 ms`, median `1,583.74 ms`, P95 `3,387.38 ms`
+- **Cost:** `$0.00` (mock evaluation; zero real LLM API calls)
+- **Bug surfaced & fixed during T12:** `backend/app/agent/mcp_bridge.py` (`_parse_call_result`) now strips FastMCP's `"Error executing tool <name>: "` prefix on `ToolError` payloads so `error_code`, `message`, and `details` are parsed cleanly instead of falling back to raw text.
+
+### Known Limitations
+- No live `GEMINI_API_KEY` or `GROQ_API_KEY` is configured locally, so automated runs use the deterministic scripted mock driver; live provider quality/cost metrics remain pending credentials.
+- `twiggy_genie_v1/dishes.json` has no `description` field; the dish prompt-injection scenario (`sec_prompt_injection_dish_text`) inserts one isolated temporary-DB dish (`D9901` under `R001`) without touching source files.
+- The exact 8-tool MCP contract has no standalone `remove_from_cart` tool, so `cart_replace_dish` exercises `add_to_cart(replace_cart=true)`.
+- Database `CHECK` constraints forbid storing invalid `veg_type` rows, so `safety_missing_dietary_metadata` verifies fail-closed guard logic directly alongside a live MCP cart check.
+- Empty T01 `eval/` placeholder directory remains untouched; active harness lives in `evaluation/`.
 
 ---
 
@@ -606,7 +615,7 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [x] **T08. Twiggy MCP Server (`/mcp`)** — Official `mcp==1.30.0` SDK (`FastMCP`) Streamable HTTP mounted at exact `/mcp` (no redirect), `BearerAuthMCPMiddleware` + `ContextVar`, pooled `BackendAPIClient`, exact 8 typed tools with zero direct DB imports. *Verify:* 71/71 pytest checks pass (`test_mcp.py` + T01–T07 tests), including live Uvicorn + official `streamable_http_client` multi-user E2E test.
 - [ ] **T09. MCP Inspector Check** — Manually connect MCP Inspector to local `http://127.0.0.1:8000/mcp` with a user Bearer token. *Verify:* all 8 tools list cleanly with clear schemas and execute end-to-end.
 - [x] **T10. Genie AI Agent & SSE Streaming (`/api/chat`)** — Provider-independent `GeminiProvider` (`google-genai==1.75.0`) + `GroqProvider` (`groq==1.7.0`), official MCP `streamable_http_client` bridge, `<untrusted_catalog_data>` framing, deterministic confirmation/budget/high-value gates, SSE events, conversation persistence & isolation. *Verify:* 77/77 pytest checks pass (`test_agent.py` + T01–T08 tests), including live `POST /api/chat` → `/mcp` → backend E2E with scripted mock LLM.
-- [ ] **T11. Evaluation Harness (`eval/`)** — Implement `eval/run_eval.py` (all 40 intents in `intents.json` + `eval/adversarial.json` covering `R007`–`R118` injections, `R013` closed, confirm replay/expiry, cross-user isolation, cancel). *Verify:* generates JSON + Markdown scorecard; tune prompts/guardrails until all safety metrics = 100%.
+- [x] **T11. Evaluation Harness (`evaluation/`)** — Implemented 30 dataset-grounded scenarios across 5 categories (`discovery`, `menu_and_cart`, `dietary_and_allergen_safety`, `budget_and_confirmation`, `security_and_ownership`), isolated temp DB + real Uvicorn `/mcp` + `POST /api/chat` runner (`evaluation/runner.py`), pure metrics (`evaluation/metrics.py`), JSON/Markdown/terminal reporter (`evaluation/reporter.py`), and fixed FastMCP `ToolError` prefix parsing in `backend/app/agent/mcp_bridge.py`. *Verify:* `evaluation.runner` passes `30/30` (`0` guardrail violations, `14` safely blocked attempts); full pytest suite `85/85` passed (`test_evaluation.py` + T01–T10 tests).
 
 ### Day 3 — Next.js Frontend, Deployment & Final Verification
 - [x] **T12. Next.js + TypeScript Frontend Scaffold** — App Router, responsive CSS, Quick Demo (`/api/eval/token`), Login/Register/Logout, Profile/Allergens modal, typed API client, `frontend/.env.example`. *Verify:* `npm test` (7/7), `tsc --noEmit`, and `next build` pass cleanly.
