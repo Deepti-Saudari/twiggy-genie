@@ -13,13 +13,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
 from backend.app.agent.mcp_bridge import DiscoveredMCPTool
+from backend.app.agent.prompts import redact_secrets
 from backend.app.config import Settings
+
+logger = logging.getLogger(__name__)
 
 
 class LLMProviderError(Exception):
@@ -108,9 +113,39 @@ def _parse_tool_arguments(raw_args: Any, tool_name: str) -> dict[str, Any]:
     )
 
 
-def _classify_provider_exception(exc: Exception, provider_name: str) -> LLMProviderError:
+def _log_provider_exception(
+    exc: Exception,
+    provider_name: str,
+    *,
+    model: str | None = None,
+) -> None:
+    """Log redacted provider exception details and traceback for server diagnostics.
+
+    Never logs API keys, Bearer tokens, database URLs, or prompt contents.
+    """
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    safe_msg = redact_secrets(str(exc))
+    safe_tb = redact_secrets("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    logger.error(
+        "LLM provider failure: provider=%s model=%s status=%s exc_type=%s message=%s\n%s",
+        provider_name,
+        model or "unknown",
+        status_code if status_code is not None else "n/a",
+        type(exc).__name__,
+        safe_msg,
+        safe_tb,
+    )
+
+
+def _classify_provider_exception(
+    exc: Exception,
+    provider_name: str,
+    *,
+    model: str | None = None,
+) -> LLMProviderError:
     if isinstance(exc, LLMProviderError):
         return exc
+    _log_provider_exception(exc, provider_name, model=model)
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return LLMProviderError(
             "PROVIDER_TIMEOUT",
@@ -127,7 +162,14 @@ def _classify_provider_exception(exc: Exception, provider_name: str) -> LLMProvi
             "PROVIDER_TIMEOUT",
             f"{provider_name} request timed out.",
         )
-    if "401" in text or "api key" in text or "unauthorized" in text:
+    if (
+        "401" in text
+        or "403" in text
+        or "api key" in text
+        or "api_key_invalid" in text
+        or "permission_denied" in text
+        or "unauthorized" in text
+    ):
         return LLMProviderError(
             "PROVIDER_AUTH_ERROR",
             f"{provider_name} rejected the configured API credentials.",
@@ -245,7 +287,7 @@ class GeminiProvider(LLMProvider):
                 timeout=self._timeout_seconds,
             )
         except Exception as exc:
-            raise _classify_provider_exception(exc, "Gemini") from exc
+            raise _classify_provider_exception(exc, "Gemini", model=self._model) from exc
 
         if response is None:
             raise LLMProviderError(
@@ -374,7 +416,7 @@ class GroqProvider(LLMProvider):
                 timeout=self._timeout_seconds,
             )
         except Exception as exc:
-            raise _classify_provider_exception(exc, "Groq") from exc
+            raise _classify_provider_exception(exc, "Groq", model=self._model) from exc
 
         choices = getattr(response, "choices", None) or []
         if not choices or getattr(choices[0], "message", None) is None:

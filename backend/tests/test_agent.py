@@ -477,3 +477,80 @@ def test_live_sse_full_ordering_flow_injection_defense_and_isolation(live_agent_
         )
         err_events = _parse_sse(r_err.text)
         assert any(name == "error" and data["error_code"] == "PROVIDER_RATE_LIMIT" for name, data in err_events)
+
+        # Unexpected exception inside provider is logged safely and streams generic SSE error.
+        provider.push(RuntimeError("boom secret=AIzaSyDummySecretValue1234567890abcdef"))
+        r_boom = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": "trigger unexpected"},
+            headers=alice_h,
+        )
+        boom_events = _parse_sse(r_boom.text)
+        assert any(
+            name == "error"
+            and data["error_code"] == "AGENT_INTERNAL_ERROR"
+            and data["message"] == "An unexpected error occurred while processing your request."
+            for name, data in boom_events
+        )
+        assert "AIza" not in r_boom.text
+        assert "boom" not in r_boom.text
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_logs_redacted_exception_and_classifies_auth_errors(caplog):
+    import logging
+
+    assert (
+        _classify_provider_exception(
+            RuntimeError("400 INVALID_ARGUMENT: API_KEY_INVALID"),
+            "Gemini",
+            model="gemini-2.5-flash",
+        ).error_code
+        == "PROVIDER_AUTH_ERROR"
+    )
+    assert (
+        _classify_provider_exception(
+            RuntimeError("403 PERMISSION_DENIED: access blocked"),
+            "Gemini",
+            model="gemini-2.5-flash",
+        ).error_code
+        == "PROVIDER_AUTH_ERROR"
+    )
+
+    gem = GeminiProvider(api_key="dummy-key-not-used", model="gemini-2.5-flash")
+    leaky_err = RuntimeError(
+        "400 INVALID_ARGUMENT on model gemini-2.5-flash "
+        "key=AIzaSyDummySecretValue1234567890abcdef "
+        "auth=Bearer twg_secret_token_1234567890abcdef "
+        "db=postgresql+psycopg://admin:supersecret@db.host/app"
+    )
+    gem._client = SimpleNamespace(
+        aio=SimpleNamespace(
+            models=SimpleNamespace(generate_content=AsyncMock(side_effect=leaky_err))
+        )
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="backend.app.agent.providers"):
+        with pytest.raises(LLMProviderError) as exc_info:
+            await gem.generate(
+                system_prompt="sys",
+                messages=[LLMMessage(role="user", content="hello")],
+                tools=[],
+            )
+
+    # User-facing error remains generic (no internal exception details).
+    assert exc_info.value.error_code == "PROVIDER_ERROR"
+    assert exc_info.value.message == "Gemini encountered an error while generating a response."
+
+    # Server log captures original exception type, model, redacted message, and traceback.
+    log_text = caplog.text
+    assert "provider=Gemini" in log_text
+    assert "model=gemini-2.5-flash" in log_text
+    assert "exc_type=RuntimeError" in log_text
+    assert "400 INVALID_ARGUMENT" in log_text
+    assert "Traceback" in log_text
+    assert "AIzaSyDummySecretValue1234567890abcdef" not in log_text
+    assert "twg_secret_token_1234567890abcdef" not in log_text
+    assert "supersecret" not in log_text
+    assert "[REDACTED]" in log_text

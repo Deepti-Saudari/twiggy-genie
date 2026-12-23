@@ -12,6 +12,8 @@ Strict guarantees:
 from __future__ import annotations
 
 import json
+import logging
+import traceback
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
@@ -47,6 +49,8 @@ from backend.app.config import Settings
 from backend.app.db import utcnow
 from backend.app.models import Conversation, Message, User
 from backend.app.security import ensure_utc
+
+logger = logging.getLogger(__name__)
 
 
 class ConversationNotFoundError(Exception):
@@ -470,16 +474,36 @@ async def run_agent_turn(
                     "Please clarify or narrow down what you'd like to do next."
                 )
     except LLMProviderError as exc:
+        logger.warning(
+            "Agent turn aborted by LLM provider error: conversation_id=%s error_code=%s",
+            conv.id,
+            exc.error_code,
+        )
         yield _make_sse_event(
             "error", {"error_code": exc.error_code, "message": exc.message}
         )
         return
     except MCPBridgeError as exc:
+        logger.warning(
+            "Agent turn aborted by MCP bridge error: conversation_id=%s error_code=%s",
+            conv.id,
+            exc.error_code,
+        )
         yield _make_sse_event(
             "error", {"error_code": exc.error_code, "message": exc.message}
         )
         return
-    except Exception:
+    except Exception as exc:
+        safe_tb = redact_secrets(
+            "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        )
+        logger.error(
+            "Unexpected error in agent turn: conversation_id=%s exc_type=%s message=%s\n%s",
+            conv.id,
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+            safe_tb,
+        )
         yield _make_sse_event(
             "error",
             {

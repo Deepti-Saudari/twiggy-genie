@@ -9,7 +9,14 @@ from typing import Any
 from backend.app.models import User
 
 _SECRET_PATTERNS = re.compile(
-    r"(Bearer\s+[A-Za-z0-9._~+/-]+|twg_[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|gsk_[A-Za-z0-9_-]{16,})",
+    r"("
+    r"Bearer\s+[A-Za-z0-9._~+/-]+|"
+    r"twg_[A-Za-z0-9_-]{16,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|"
+    r"gsk_[A-Za-z0-9_-]{16,}|"
+    r"postgres(?:ql)?(?:\+[a-z0-9_]+)?://[^\s'\"<>]+|"
+    r"(?:api[_-]?key|x-goog-api-key|key)=[A-Za-z0-9._~+/-]{8,}"
+    r")",
     re.IGNORECASE,
 )
 

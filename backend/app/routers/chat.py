@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import traceback
 from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -20,6 +22,7 @@ from backend.app.agent.orchestrator import (
     list_conversations,
     run_agent_turn,
 )
+from backend.app.agent.prompts import redact_secrets
 from backend.app.agent.providers import LLMProvider
 from backend.app.config import get_settings
 from backend.app.db import get_db
@@ -32,6 +35,7 @@ from backend.app.deps import (
 from backend.app.models import User
 
 router = APIRouter(prefix="/api", tags=["agent"])
+logger = logging.getLogger(__name__)
 
 
 def _format_sse(event_name: str, data: dict) -> str:
@@ -59,18 +63,37 @@ async def chat_stream(
     settings = get_settings()
 
     async def event_generator() -> AsyncIterator[str]:
-        async for evt in run_agent_turn(
-            session=session,
-            user=auth.user,
-            bearer_token=raw_token,
-            message=payload.message,
-            conversation_id=payload.conversation_id,
-            settings=settings,
-            provider=provider_override,
-        ):
-            if await request.is_disconnected():
-                break
-            yield _format_sse(evt["event"], evt["data"])
+        try:
+            async for evt in run_agent_turn(
+                session=session,
+                user=auth.user,
+                bearer_token=raw_token,
+                message=payload.message,
+                conversation_id=payload.conversation_id,
+                settings=settings,
+                provider=provider_override,
+            ):
+                if await request.is_disconnected():
+                    break
+                yield _format_sse(evt["event"], evt["data"])
+        except Exception as exc:
+            safe_tb = redact_secrets(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+            )
+            logger.error(
+                "Unhandled SSE stream error: exc_type=%s message=%s\n%s",
+                type(exc).__name__,
+                redact_secrets(str(exc)),
+                safe_tb,
+            )
+            if not await request.is_disconnected():
+                yield _format_sse(
+                    "error",
+                    {
+                        "error_code": "AGENT_INTERNAL_ERROR",
+                        "message": "An unexpected error occurred while processing your request.",
+                    },
+                )
 
     return StreamingResponse(
         event_generator(),
