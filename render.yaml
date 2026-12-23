@@ -1,0 +1,57 @@
+# Render Blueprint for Twiggy Genie (Single Web Service + Managed PostgreSQL)
+# Secrets and deployment-specific URLs use `sync: false` so you enter them safely
+# in the Render Dashboard — NEVER commit real credentials here.
+
+databases:
+  - name: twiggy-genie-db
+    plan: free
+    databaseName: twiggy_genie
+    user: twiggy_user
+
+services:
+  - type: web
+    name: twiggy-genie-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.7"
+      - key: APP_ENV
+        value: production
+      - key: ALLOW_SQLITE_IN_PRODUCTION
+        value: "false"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: twiggy-genie-db
+          property: connectionString
+      - key: CLOCK_TZ
+        value: Asia/Kolkata
+      - key: ENFORCE_OPEN_HOURS
+        value: "false"
+      - key: STRICT_BUDGET_ENFORCEMENT
+        value: "false"
+      - key: HIGH_VALUE_THRESHOLD_INR
+        value: "2000"
+      - key: FLAT_DELIVERY_FEE_INR
+        value: "0"
+      - key: FREE_DELIVERY_THRESHOLD_INR
+        value: "0"
+      - key: TAX_RATE
+        value: "0.0"
+      # Set these in the Render Dashboard after deploying Vercel & choosing your LLM:
+      - key: CORS_ORIGINS
+        sync: false
+      - key: LLM_PROVIDER
+        sync: false
+      - key: LLM_MODEL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: MCP_ALLOWED_HOSTS
+        sync: false

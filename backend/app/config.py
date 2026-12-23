@@ -7,6 +7,7 @@ or a local ``.env`` file without hardcoding secrets or API keys.
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -161,6 +162,18 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def resolve_production_loopback_urls(self) -> "Settings":
+        """Keep internal MCP/API loopback aligned with Render's runtime ``PORT``."""
+        if self.app_env == "production":
+            raw_port = os.environ.get("PORT", "").strip()
+            if raw_port.isdigit() and int(raw_port) > 0:
+                if "backend_base_url" not in self.model_fields_set:
+                    self.backend_base_url = f"http://127.0.0.1:{int(raw_port)}"
+                if "mcp_endpoint_url" not in self.model_fields_set:
+                    self.mcp_endpoint_url = f"{self.backend_base_url.rstrip('/')}/mcp"
+        return self
+
+    @model_validator(mode="after")
     def validate_lifecycle_order(self) -> "Settings":
         """Ensure simulated order status thresholds are monotonically non-decreasing."""
         if not (
@@ -187,8 +200,12 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        """Parse comma-separated CORS origins into a clean list."""
-        return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+        """Parse comma-separated CORS origins (stripping trailing slashes)."""
+        return [
+            origin.strip().rstrip("/")
+            for origin in self.cors_origins.split(",")
+            if origin.strip().rstrip("/")
+        ]
 
     @property
     def mcp_allowed_hosts_list(self) -> list[str]:

@@ -50,6 +50,30 @@ def test_render_external_hostname_in_mcp_allowed_hosts():
     assert "custom.example.com" in hosts
 
 
+def test_production_loopback_tracks_render_port_and_strips_cors_slash(monkeypatch):
+    monkeypatch.setenv("PORT", "10000")
+    settings = Settings(
+        _env_file=None,
+        app_env="production",
+        database_url="postgresql://user:pass@db.internal:5432/twiggy",
+        cors_origins="https://twiggy-genie.vercel.app/, http://localhost:3000/ ",
+    )
+    assert settings.backend_base_url == "http://127.0.0.1:10000"
+    assert settings.mcp_endpoint_url == "http://127.0.0.1:10000/mcp"
+    assert settings.cors_origins_list == [
+        "https://twiggy-genie.vercel.app",
+        "http://localhost:3000",
+    ]
+
+    explicit = Settings(
+        _env_file=None,
+        app_env="production",
+        database_url="postgresql://user:pass@db.internal:5432/twiggy",
+        backend_base_url="https://custom.onrender.com",
+    )
+    assert explicit.backend_base_url == "https://custom.onrender.com"
+
+
 def test_health_endpoint_reports_seeded_catalog(tmp_path: Path):
     db_file = tmp_path / "health.db"
     engine = build_engine(f"sqlite:///{db_file}")
