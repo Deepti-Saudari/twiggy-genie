@@ -196,3 +196,65 @@ test("applySSEEvent clears preview on cart change, handles place_order and error
   assert.equal(state.error?.error_code, "PROVIDER_RATE_LIMIT");
   assert.equal(state.assistantMessage.isStreaming, false);
 });
+
+test("applySSEEvent clears stale preview when place_order reports expired or used confirmation", () => {
+  for (const errorCode of [
+    "CONFIRMATION_EXPIRED",
+    "CONFIRMATION_INVALID",
+    "CONFIRMATION_ALREADY_USED",
+    "CONFIRMATION_MISMATCH",
+  ]) {
+    let state = createInitialTurnState(
+      "tmp-exp",
+      "conv-1",
+      { items: [], item_count: 1, subtotal: 286 },
+      {
+        confirmation_id: "cnf_stale",
+        expires_at: "2026-12-23T10:00:00Z",
+        restaurant: {
+          id: "R001",
+          name: "Chaat Hub 1",
+          city: "Bengaluru",
+          cuisine: "South Indian",
+          open_hours: "10:00-23:00",
+          is_open: true,
+          is_orderable_now: true,
+        },
+        items: [],
+        item_count: 1,
+        subtotal: 286,
+        delivery_fee: 0,
+        tax: 0,
+        total: 286,
+        currency: "INR",
+        distance_km: 1,
+        prep_minutes: 10,
+        travel_minutes: 10,
+        eta_minutes: 20,
+        coords_source: "city_center_fallback",
+        delivery_address: "Bengaluru",
+        budget_limit: 500,
+        over_budget: false,
+        budget_acknowledgement_required: false,
+        budget_acknowledged: false,
+        requires_high_value_confirm: false,
+        high_value_threshold_inr: 2000,
+        warnings: [],
+      },
+      null,
+    );
+
+    state = applySSEEvent(state, {
+      event: "tool_result",
+      data: {
+        step: 1,
+        tool_name: "place_order",
+        ok: false,
+        is_error: true,
+        summary: `place_order failed: ${errorCode}`,
+        data: { error_code: errorCode, message: "Preview invalid." },
+      },
+    });
+    assert.equal(state.orderPreview, null, `expected preview cleared for ${errorCode}`);
+  }
+});

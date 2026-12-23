@@ -73,6 +73,7 @@ export function GenieWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
+  const sendingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -149,10 +150,14 @@ export function GenieWorkspace({
     inputRef.current?.focus();
   }
 
-  async function sendMessage(rawText: string) {
+  async function sendMessage(
+    rawText: string,
+    options?: { confirmationId?: string | null },
+  ) {
     const text = rawText.trim();
-    if (!text || isStreaming) return;
+    if (!text || isStreaming || sendingRef.current) return;
 
+    sendingRef.current = true;
     setErrorBanner(null);
     setInput("");
     setMobilePane("chat");
@@ -184,6 +189,7 @@ export function GenieWorkspace({
         token,
         message: text,
         conversationId: activeConvId,
+        confirmationId: options?.confirmationId ?? null,
         signal: controller.signal,
         onEvent: (evt) => {
           turnState = applySSEEvent(turnState, evt);
@@ -233,6 +239,7 @@ export function GenieWorkspace({
       );
     } finally {
       abortRef.current = null;
+      sendingRef.current = false;
       setIsStreaming(false);
       // Remove completely empty assistant placeholder if an error stopped output before any text/tools.
       setMessages((prev) =>
@@ -440,7 +447,7 @@ export function GenieWorkspace({
                 <OrderPreviewCard
                   preview={orderPreview}
                   busy={isStreaming}
-                  onSendAction={(text) => void sendMessage(text)}
+                  onSendAction={(text, options) => void sendMessage(text, options)}
                   onRequestChange={(draft) => {
                     setInput(draft);
                     inputRef.current?.focus();

@@ -662,3 +662,112 @@ async def test_gemini_35_flash_lite_thought_signature_grouping_and_config():
     assert len(tool_resp_parts) == 2
     assert [p.function_response.id for p in tool_resp_parts] == ["gfc_1", "gfc_2"]
     assert [p.function_response.name for p in tool_resp_parts] == ["search_restaurants", "view_cart"]
+
+
+def test_confirmation_reuse_button_click_duplicate_and_expiry(live_agent_env):
+    """Verify explicit button confirm reuses prior preview ID without re-previewing."""
+    from datetime import timedelta
+    from sqlalchemy import select
+    from backend.app.db import session_scope, utcnow
+    from backend.app.models import Order, OrderConfirmation
+
+    base_url, factory, provider = live_agent_env
+
+    with httpx.Client(timeout=20.0) as http:
+        user = http.post(
+            f"{base_url}/api/eval/token",
+            json={"profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000}},
+        ).json()
+        headers = {"Authorization": f"Bearer {user['token']}"}
+
+        # Turn 1: add dish + preview (in a prior turn)
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("b1", "add_to_cart", {"dish_id": "D0001", "quantity": 1})]),
+            LLMResponse(tool_calls=[LLMToolCall("b2", "preview_order", {})]),
+            LLMResponse(text="Preview ready."),
+        )
+        r1 = http.post(f"{base_url}/api/chat", json={"message": "Add D0001 and preview"}, headers=headers)
+        ev1 = _parse_sse(r1.text)
+        conv_id = next(d["conversation_id"] for n, d in ev1 if n == "conversation")
+        cid = next(d["confirmation_id"] for n, d in ev1 if n == "order_preview")
+
+        # Unit check: system prompt now includes active confirmation_id, and
+        # _guard_agent_tool_call blocks redundant preview_order on affirmative turn.
+        from backend.app.agent.confirmation import PendingPreviewState
+        from backend.app.agent.orchestrator import _guard_agent_tool_call
+        from backend.app.agent.prompts import build_system_prompt
+
+        pending = PendingPreviewState(
+            confirmation_id=cid,
+            total=343,
+            requires_high_value_confirm=False,
+            over_budget=False,
+            budget_acknowledgement_required=False,
+        )
+        sys_prompt = build_system_prompt(
+            SimpleNamespace(diet="veg", allergen_links=[], max_budget=1000, city="Bengaluru", default_address="12 MG Rd"),
+            pending_preview=pending,
+        )
+        assert cid in sys_prompt
+        dup_prev = _guard_agent_tool_call(
+            tool_name="preview_order",
+            arguments={},
+            allowed_tool_names={"preview_order", "place_order"},
+            user_message="Yes, place the order",
+            pending_preview=pending,
+            preview_called_this_turn=False,
+            placed_this_turn=False,
+        )
+        assert dup_prev is not None and dup_prev[0] == "PREVIEW_ALREADY_EXISTS"
+
+        # Turn 2: Simulate expired preview on DB -> Confirm button gets CONFIRMATION_EXPIRED, 0 orders.
+        with session_scope(factory) as db:
+            conf = db.scalar(select(OrderConfirmation).where(OrderConfirmation.confirmation_id == cid))
+            conf.expires_at = utcnow() - timedelta(seconds=10)
+
+        r_exp = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": "Yes, place the order", "confirmation_id": cid},
+            headers=headers,
+        )
+        ev_exp = _parse_sse(r_exp.text)
+        exp_res = [d for n, d in ev_exp if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert len(exp_res) == 1 and exp_res[0]["is_error"] is True
+        assert exp_res[0]["data"]["error_code"] == "CONFIRMATION_EXPIRED"
+        with session_scope(factory) as db:
+            assert db.scalars(select(Order).where(Order.user_id == user["user"]["id"])).all() == []
+
+        # Turn 3: Fresh preview, then Confirm button places order directly via /mcp (no LLM needed).
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("b3", "preview_order", {})]),
+            LLMResponse(text="Fresh preview ready."),
+        )
+        r_prev2 = http.post(f"{base_url}/api/chat", json={"conversation_id": conv_id, "message": "Preview again"}, headers=headers)
+        cid2 = next(d["confirmation_id"] for n, d in _parse_sse(r_prev2.text) if n == "order_preview")
+
+        # Note: provider queue is intentionally empty — direct button confirm must NOT need the LLM.
+        r_ok = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": "Yes, place the order", "confirmation_id": cid2},
+            headers=headers,
+        )
+        ev_ok = _parse_sse(r_ok.text)
+        ok_res = [d for n, d in ev_ok if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert len(ok_res) == 1 and ok_res[0]["is_error"] is False
+        assert ok_res[0]["data"]["status"] == "PLACED"
+        # No preview_order emitted during confirmation turn!
+        assert not any(n == "tool_call" and d["tool_name"] == "preview_order" for n, d in ev_ok)
+
+        # Turn 4: Duplicate click with same confirmation_id is blocked and leaves exactly 1 order.
+        r_dup = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": "Yes, place the order", "confirmation_id": cid2},
+            headers=headers,
+        )
+        ev_dup = _parse_sse(r_dup.text)
+        dup_res = [d for n, d in ev_dup if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert len(dup_res) == 1 and dup_res[0]["is_error"] is True
+        assert dup_res[0]["data"]["error_code"] == "PREVIEW_REQUIRED"
+        with session_scope(factory) as db:
+            orders = db.scalars(select(Order).where(Order.user_id == user["user"]["id"])).all()
+            assert len(orders) == 1

@@ -175,6 +175,17 @@ export function applySSEEvent(
             nextTrackedOrder = payload;
           }
         }
+      } else if (isError && toolName === "place_order" && payload) {
+        const errCode = typeof payload.error_code === "string" ? payload.error_code : "";
+        if (
+          errCode === "CONFIRMATION_EXPIRED" ||
+          errCode === "CONFIRMATION_INVALID" ||
+          errCode === "CONFIRMATION_ALREADY_USED" ||
+          errCode === "CONFIRMATION_MISMATCH"
+        ) {
+          // Clear dead preview so user sees they must generate a fresh preview.
+          nextPreview = null;
+        }
       }
 
       return {

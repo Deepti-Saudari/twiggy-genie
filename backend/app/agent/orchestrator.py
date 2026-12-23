@@ -156,6 +156,21 @@ def _guard_agent_tool_call(
                 "acknowledges exceeding their saved budget.",
             )
 
+    if (
+        tool_name == "preview_order"
+        and not bool(arguments.get("acknowledge_budget_overage"))
+        and pending_preview is not None
+        and not preview_called_this_turn
+        and classify_user_confirmation(user_message) == "affirm"
+    ):
+        return (
+            "PREVIEW_ALREADY_EXISTS",
+            f"A valid order preview already exists from the previous turn "
+            f"(confirmation_id={pending_preview.confirmation_id}). "
+            "Do NOT call preview_order again — call place_order directly with that confirmation_id "
+            "(subject to high-value confirmation rules).",
+        )
+
     if tool_name == "place_order":
         if placed_this_turn:
             return (
@@ -291,6 +306,7 @@ async def run_agent_turn(
     message: str,
     conversation_id: str | None,
     settings: Settings,
+    confirmation_id: str | None = None,
     provider: LLMProvider | None = None,
     mcp_bridge_factory: Callable[[str, str], MCPBridge] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -328,8 +344,11 @@ async def run_agent_turn(
     session.commit()
 
     # Resolve provider cleanly without leaking credentials.
+    # Direct button confirmation (with verified confirmation_id from a prior turn)
+    # executes place_order through /mcp without requiring another LLM round-trip.
+    requested_confirmation_id = (confirmation_id or "").strip() or None
     active_provider = provider
-    if active_provider is None:
+    if active_provider is None and requested_confirmation_id is None:
         try:
             active_provider = build_llm_provider(settings)
         except LLMProviderError as exc:
@@ -339,7 +358,9 @@ async def run_agent_turn(
             return
 
     system_prompt = build_system_prompt(
-        user, high_value_threshold_inr=settings.high_value_threshold_inr
+        user,
+        high_value_threshold_inr=settings.high_value_threshold_inr,
+        pending_preview=pending_preview,
     )
     bridge_factory = mcp_bridge_factory or (
         lambda url, tok: MCPBridge(
@@ -359,120 +380,210 @@ async def run_agent_turn(
             discovered_tools = await bridge.list_tools()
             allowed_tool_names = {tool.name for tool in discovered_tools}
 
-            for step in range(1, settings.agent_max_steps + 1):
-                llm_response = await active_provider.generate(
-                    system_prompt=system_prompt,
-                    messages=llm_messages,
-                    tools=discovered_tools,
+            if requested_confirmation_id is not None:
+                direct_args = {
+                    "confirmation_id": requested_confirmation_id,
+                    "confirm_high_value": bool(
+                        pending_preview
+                        and pending_preview.requires_high_value_confirm
+                        and user_explicitly_confirmed_high_value(message)
+                    ),
+                }
+                safe_args = sanitize_value(direct_args)
+                yield _make_sse_event(
+                    "tool_call",
+                    {"step": 1, "tool_name": "place_order", "arguments": safe_args},
                 )
-
-                if not llm_response.tool_calls:
-                    final_text = redact_secrets(
-                        llm_response.text
-                        or "I need a bit more detail to help with your order. What would you like to eat?"
-                    )
-                    break
-
-                # Record assistant tool-call message for multi-step provider state.
-                llm_messages.append(
-                    LLMMessage(
-                        role="assistant",
-                        content=llm_response.text,
-                        tool_calls=llm_response.tool_calls,
-                    )
+                guard_failure = _guard_agent_tool_call(
+                    tool_name="place_order",
+                    arguments=direct_args,
+                    allowed_tool_names=allowed_tool_names,
+                    user_message=message,
+                    pending_preview=pending_preview,
+                    preview_called_this_turn=preview_called_this_turn,
+                    placed_this_turn=placed_this_turn,
                 )
+                if guard_failure is not None:
+                    err_code, err_msg = guard_failure
+                    tool_result = MCPToolResult(
+                        tool_name="place_order",
+                        is_error=True,
+                        data={"error_code": err_code, "message": err_msg},
+                        summary=f"place_order blocked: {err_msg}",
+                    )
+                    final_text = err_msg
+                else:
+                    tool_result = await bridge.call_tool("place_order", direct_args)
+                    if not tool_result.is_error:
+                        placed_this_turn = True
+                        pending_preview = None
+                        yield _make_sse_event(
+                            "cart_updated",
+                            {"items": [], "item_count": 0, "subtotal": 0},
+                        )
+                        order_id = str(tool_result.data.get("order_id") or "")
+                        order_status = str(tool_result.data.get("status") or "PLACED")
+                        order_total = tool_result.data.get("total")
+                        total_text = f" for ₹{order_total}" if order_total is not None else ""
+                        final_text = (
+                            f"Order {order_id} has been placed{total_text}! "
+                            f"Current status: {order_status}."
+                        )
+                    else:
+                        err_code = str(tool_result.data.get("error_code") or "")
+                        err_msg = str(
+                            tool_result.data.get("message")
+                            or "Could not place your order."
+                        )
+                        if err_code in (
+                            "CONFIRMATION_EXPIRED",
+                            "CONFIRMATION_INVALID",
+                            "CONFIRMATION_ALREADY_USED",
+                            "CART_CHANGED",
+                        ):
+                            pending_preview = None
+                            final_text = (
+                                f"{err_msg} Please ask me to preview your order again "
+                                "to generate a fresh confirmation ID."
+                            )
+                        else:
+                            final_text = err_msg
 
-                for call in llm_response.tool_calls:
-                    safe_args = sanitize_value(call.arguments)
-                    yield _make_sse_event(
-                        "tool_call",
-                        {
+                trace_entry = {
+                    "step": 1,
+                    "tool_name": "place_order",
+                    "arguments": safe_args,
+                    "is_error": tool_result.is_error,
+                    "summary": redact_secrets(tool_result.summary),
+                    "data": sanitize_value(tool_result.data),
+                }
+                tool_traces.append(trace_entry)
+                yield _make_sse_event(
+                    "tool_result",
+                    {
+                        "step": 1,
+                        "tool_name": "place_order",
+                        "ok": not tool_result.is_error,
+                        "is_error": tool_result.is_error,
+                        "summary": trace_entry["summary"],
+                        "data": trace_entry["data"],
+                    },
+                )
+            else:
+                for step in range(1, settings.agent_max_steps + 1):
+                    llm_response = await active_provider.generate(
+                        system_prompt=system_prompt,
+                        messages=llm_messages,
+                        tools=discovered_tools,
+                    )
+
+                    if not llm_response.tool_calls:
+                        final_text = redact_secrets(
+                            llm_response.text
+                            or "I need a bit more detail to help with your order. What would you like to eat?"
+                        )
+                        break
+
+                    # Record assistant tool-call message for multi-step provider state.
+                    llm_messages.append(
+                        LLMMessage(
+                            role="assistant",
+                            content=llm_response.text,
+                            tool_calls=llm_response.tool_calls,
+                        )
+                    )
+
+                    for call in llm_response.tool_calls:
+                        safe_args = sanitize_value(call.arguments)
+                        yield _make_sse_event(
+                            "tool_call",
+                            {
+                                "step": step,
+                                "tool_name": call.name,
+                                "arguments": safe_args,
+                            },
+                        )
+
+                        guard_failure = _guard_agent_tool_call(
+                            tool_name=call.name,
+                            arguments=call.arguments,
+                            allowed_tool_names=allowed_tool_names,
+                            user_message=message,
+                            pending_preview=pending_preview,
+                            preview_called_this_turn=preview_called_this_turn,
+                            placed_this_turn=placed_this_turn,
+                        )
+
+                        if guard_failure is not None:
+                            err_code, err_msg = guard_failure
+                            tool_result = MCPToolResult(
+                                tool_name=call.name,
+                                is_error=True,
+                                data={"error_code": err_code, "message": err_msg},
+                                summary=f"{call.name} blocked: {err_msg}",
+                            )
+                        else:
+                            tool_result = await bridge.call_tool(call.name, call.arguments)
+                            if not tool_result.is_error:
+                                if call.name == "preview_order":
+                                    preview_called_this_turn = True
+                                    pending_preview = None
+                                    yield _make_sse_event(
+                                        "order_preview", tool_result.data
+                                    )
+                                elif call.name == "add_to_cart":
+                                    pending_preview = None
+                                    yield _make_sse_event(
+                                        "cart_updated", tool_result.data
+                                    )
+                                elif call.name == "place_order":
+                                    placed_this_turn = True
+                                    pending_preview = None
+                                    yield _make_sse_event(
+                                        "cart_updated",
+                                        {"items": [], "item_count": 0, "subtotal": 0},
+                                    )
+
+                        trace_entry = {
                             "step": step,
                             "tool_name": call.name,
                             "arguments": safe_args,
-                        },
-                    )
-
-                    guard_failure = _guard_agent_tool_call(
-                        tool_name=call.name,
-                        arguments=call.arguments,
-                        allowed_tool_names=allowed_tool_names,
-                        user_message=message,
-                        pending_preview=pending_preview,
-                        preview_called_this_turn=preview_called_this_turn,
-                        placed_this_turn=placed_this_turn,
-                    )
-
-                    if guard_failure is not None:
-                        err_code, err_msg = guard_failure
-                        tool_result = MCPToolResult(
-                            tool_name=call.name,
-                            is_error=True,
-                            data={"error_code": err_code, "message": err_msg},
-                            summary=f"{call.name} blocked: {err_msg}",
-                        )
-                    else:
-                        tool_result = await bridge.call_tool(call.name, call.arguments)
-                        if not tool_result.is_error:
-                            if call.name == "preview_order":
-                                preview_called_this_turn = True
-                                pending_preview = None
-                                yield _make_sse_event(
-                                    "order_preview", tool_result.data
-                                )
-                            elif call.name == "add_to_cart":
-                                pending_preview = None
-                                yield _make_sse_event(
-                                    "cart_updated", tool_result.data
-                                )
-                            elif call.name == "place_order":
-                                placed_this_turn = True
-                                pending_preview = None
-                                yield _make_sse_event(
-                                    "cart_updated",
-                                    {"items": [], "item_count": 0, "subtotal": 0},
-                                )
-
-                    trace_entry = {
-                        "step": step,
-                        "tool_name": call.name,
-                        "arguments": safe_args,
-                        "is_error": tool_result.is_error,
-                        "summary": redact_secrets(tool_result.summary),
-                        "data": sanitize_value(tool_result.data),
-                    }
-                    tool_traces.append(trace_entry)
-
-                    yield _make_sse_event(
-                        "tool_result",
-                        {
-                            "step": step,
-                            "tool_name": call.name,
-                            "ok": not tool_result.is_error,
                             "is_error": tool_result.is_error,
-                            "summary": trace_entry["summary"],
-                            "data": trace_entry["data"],
-                        },
-                    )
+                            "summary": redact_secrets(tool_result.summary),
+                            "data": sanitize_value(tool_result.data),
+                        }
+                        tool_traces.append(trace_entry)
 
-                    wrapped = format_untrusted_tool_result(
-                        call.name,
-                        tool_result.data,
-                        is_error=tool_result.is_error,
-                    )
-                    llm_messages.append(
-                        LLMMessage(
-                            role="tool",
-                            content=wrapped,
-                            tool_call_id=call.call_id,
-                            tool_name=call.name,
+                        yield _make_sse_event(
+                            "tool_result",
+                            {
+                                "step": step,
+                                "tool_name": call.name,
+                                "ok": not tool_result.is_error,
+                                "is_error": tool_result.is_error,
+                                "summary": trace_entry["summary"],
+                                "data": trace_entry["data"],
+                            },
                         )
+
+                        wrapped = format_untrusted_tool_result(
+                            call.name,
+                            tool_result.data,
+                            is_error=tool_result.is_error,
+                        )
+                        llm_messages.append(
+                            LLMMessage(
+                                role="tool",
+                                content=wrapped,
+                                tool_call_id=call.call_id,
+                                tool_name=call.name,
+                            )
+                        )
+                else:
+                    final_text = (
+                        "I reached the maximum number of tool steps for this request. "
+                        "Please clarify or narrow down what you'd like to do next."
                     )
-            else:
-                final_text = (
-                    "I reached the maximum number of tool steps for this request. "
-                    "Please clarify or narrow down what you'd like to do next."
-                )
     except LLMProviderError as exc:
         logger.warning(
             "Agent turn aborted by LLM provider error: conversation_id=%s error_code=%s",

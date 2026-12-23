@@ -15,6 +15,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=2000)
     conversation_id: str | None = Field(default=None, max_length=64)
+    confirmation_id: str | None = Field(default=None, max_length=128)
 
     @field_validator("message")
     @classmethod
@@ -23,6 +24,14 @@ class ChatRequest(BaseModel):
         if not cleaned:
             raise ValueError("message must not be blank.")
         return cleaned
+
+    @field_validator("confirmation_id")
+    @classmethod
+    def normalize_confirmation_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
 
 
 class MessageResponse(BaseModel):

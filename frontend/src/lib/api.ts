@@ -198,11 +198,19 @@ export async function streamChatMessage(params: {
   token: string;
   message: string;
   conversationId: string | null;
+  confirmationId?: string | null;
   onEvent: (event: ParsedSSEEvent) => void;
   signal?: AbortSignal;
 }): Promise<void> {
   let res: Response;
   try {
+    const body: Record<string, unknown> = {
+      message: params.message,
+      conversation_id: params.conversationId,
+    };
+    if (params.confirmationId) {
+      body.confirmation_id = params.confirmationId;
+    }
     res = await fetch(`${API_BASE_URL}/api/chat`, {
       method: "POST",
       headers: {
@@ -210,10 +218,7 @@ export async function streamChatMessage(params: {
         "Content-Type": "application/json",
         Accept: "text/event-stream",
       },
-      body: JSON.stringify({
-        message: params.message,
-        conversation_id: params.conversationId,
-      }),
+      body: JSON.stringify(body),
       signal: params.signal,
     });
   } catch (err) {

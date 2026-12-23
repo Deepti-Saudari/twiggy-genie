@@ -70,6 +70,7 @@ async def chat_stream(
                 bearer_token=raw_token,
                 message=payload.message,
                 conversation_id=payload.conversation_id,
+                confirmation_id=payload.confirmation_id,
                 settings=settings,
                 provider=provider_override,
             ):

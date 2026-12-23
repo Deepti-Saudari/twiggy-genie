@@ -1,12 +1,12 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { formatINR, type OrderPreviewPayload } from "@/lib/types";
 
 interface OrderPreviewCardProps {
   preview: OrderPreviewPayload;
   busy: boolean;
-  onSendAction: (message: string) => void;
+  onSendAction: (message: string, options?: { confirmationId?: string | null }) => void;
   onRequestChange: (draft: string) => void;
 }
 
@@ -17,11 +17,22 @@ export function OrderPreviewCard({
   onRequestChange,
 }: OrderPreviewCardProps) {
   const [highValueChecked, setHighValueChecked] = useState(false);
+  const [confirmSubmitted, setConfirmSubmitted] = useState(false);
+  const confirmLockRef = useRef(false);
 
-  // Reset high-value checkbox whenever a fresh preview arrives.
+  // Reset high-value checkbox & double-click lock whenever a fresh preview arrives or turn finishes.
   useEffect(() => {
     setHighValueChecked(false);
+    setConfirmSubmitted(false);
+    confirmLockRef.current = false;
   }, [preview.confirmation_id, preview.total]);
+
+  useEffect(() => {
+    if (!busy) {
+      setConfirmSubmitted(false);
+      confirmLockRef.current = false;
+    }
+  }, [busy]);
 
   const needsBudgetAck =
     preview.budget_acknowledgement_required || !preview.confirmation_id;
@@ -163,16 +174,20 @@ export function OrderPreviewCard({
           <button
             type="button"
             className="btn btn-primary btn-sm"
-            disabled={busy || (needsHighValue && !highValueChecked)}
-            onClick={() =>
+            disabled={busy || confirmSubmitted || (needsHighValue && !highValueChecked)}
+            onClick={() => {
+              if (busy || confirmLockRef.current) return;
+              confirmLockRef.current = true;
+              setConfirmSubmitted(true);
               onSendAction(
                 needsHighValue
                   ? `Yes, I confirm the high-value order above ${preview.high_value_threshold_inr} with total ${formatINR(preview.total)}. Please place the order.`
                   : "Yes, place the order",
-              )
-            }
+                { confirmationId: preview.confirmation_id },
+              );
+            }}
           >
-            Confirm &amp; Place Order
+            {confirmSubmitted || busy ? "Placing Order..." : "Confirm & Place Order"}
           </button>
         )}
 

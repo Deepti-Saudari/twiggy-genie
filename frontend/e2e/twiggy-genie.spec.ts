@@ -99,7 +99,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     await previewCard.getByRole("button", { name: "Confirm & Place Order" }).click();
 
     // 13. Verify REAL DB order row was created and UI tracker shows PLACED status.
-    await expect(page.getByText(/has been placed and is currently PLACED/i)).toBeVisible();
+    await expect(page.getByText(/has been placed.*PLACED/i)).toBeVisible();
     const tracker = page.getByLabel("Order tracking");
     await expect(tracker.getByText("Placed", { exact: true }).first()).toBeVisible();
     await expect(tracker.getByText(/ORD-/)).toBeVisible();
