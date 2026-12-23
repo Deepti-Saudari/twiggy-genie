@@ -805,6 +805,15 @@ button:disabled {
   font-weight: 600;
 }
 
+.stage-item.current {
+  color: var(--accent-hover);
+  background: var(--accent-soft);
+  border: 1px solid rgba(234, 88, 12, 0.28);
+  border-radius: 7px;
+  padding: 4px 8px;
+  font-weight: 700;
+}
+
 .stage-item.cancelled {
   color: var(--red);
   font-weight: 700;

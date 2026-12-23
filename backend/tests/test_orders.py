@@ -518,7 +518,17 @@ def test_cancellation_allowed_and_disallowed_states(
             assert cancelled.status == "CANCELLED"
             assert cancelled.cancelled_at is not None
             assert cancelled.cancel_reason == "Changed mind"
-            # Cancelling again from CANCELLED must fail.
+            # Cancelled orders must NEVER advance even after deliver_sec has elapsed.
+            after_deliver = get_order(
+                session,
+                user,
+                oid,
+                settings=settings,
+                now=t0 + timedelta(seconds=settings.deliver_sec + 120),
+            )
+            assert after_deliver.status == "CANCELLED"
+            assert after_deliver.delivered_at is None
+            # Cancelling again from CANCELLED must fail and include latest snapshot.
             with pytest.raises(OrderServiceError) as exc_again:
                 cancel_order(
                     session,
@@ -529,6 +539,7 @@ def test_cancellation_allowed_and_disallowed_states(
                     now=check_now,
                 )
             assert exc_again.value.error_code == "NOT_CANCELLABLE"
+            assert exc_again.value.details["order"]["status"] == "CANCELLED"
         else:
             with pytest.raises(OrderServiceError) as exc:
                 cancel_order(
@@ -540,3 +551,10 @@ def test_cancellation_allowed_and_disallowed_states(
                     now=check_now,
                 )
             assert exc.value.error_code == "NOT_CANCELLABLE"
+            latest_order = exc.value.details["order"]
+            assert latest_order["order_id"] == oid
+            assert latest_order["status"] == expected_status
+            assert any(
+                evt["stage"] == expected_status and evt["completed"] is True
+                for evt in latest_order["timeline"]
+            )

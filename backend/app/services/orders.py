@@ -832,11 +832,16 @@ def cancel_order(
             metadata={"order_id": order.id, "status": order.status},
         )
         session.commit()
+        latest_snapshot = _serialize_order(order).model_dump(mode="json")
         raise OrderServiceError(
             error_code="NOT_CANCELLABLE",
             message=f"Order cannot be cancelled while in status '{order.status}'.",
             http_status=409,
-            details={"order_id": order.id, "status": order.status},
+            details={
+                "order_id": order.id,
+                "status": order.status,
+                "order": latest_snapshot,
+            },
         )
 
     cleaned_reason = reason.strip() if reason and reason.strip() else None
@@ -858,11 +863,16 @@ def cancel_order(
     if result.rowcount != 1:
         session.rollback()
         refreshed = _load_order_with_relations(session, order_id, user.id)
+        latest_snapshot = _serialize_order(refreshed).model_dump(mode="json")
         raise OrderServiceError(
             error_code="NOT_CANCELLABLE",
             message=f"Order cannot be cancelled while in status '{refreshed.status}'.",
             http_status=409,
-            details={"order_id": refreshed.id, "status": refreshed.status},
+            details={
+                "order_id": refreshed.id,
+                "status": refreshed.status,
+                "order": latest_snapshot,
+            },
         )
 
     _record_order_audit(

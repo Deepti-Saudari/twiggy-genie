@@ -73,10 +73,22 @@ export function OrderTrackerCard({
         {ORDER_STAGES.map((stage) => {
           const entry = timelineByStage.get(stage);
           const completed = Boolean(entry?.completed);
+          const isCurrent = !isCancelled && order.status === stage;
+          const classes = [
+            "stage-item",
+            completed ? "completed" : "",
+            isCurrent ? "current" : "",
+          ]
+            .filter(Boolean)
+            .join(" ");
           return (
-            <li key={stage} className={`stage-item ${completed ? "completed" : ""}`}>
+            <li
+              key={stage}
+              className={classes}
+              aria-current={isCurrent ? "step" : undefined}
+            >
               <span>
-                {completed ? "●" : "○"} {STAGE_LABELS[stage]}
+                {isCurrent ? "◉" : completed ? "●" : "○"} {STAGE_LABELS[stage]}
               </span>
               {entry?.timestamp && (
                 <span style={{ fontSize: "0.73rem" }}>

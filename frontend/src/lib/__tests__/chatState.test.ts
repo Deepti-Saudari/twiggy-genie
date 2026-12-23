@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { applySSEEvent, createInitialTurnState } from "../chatState.ts";
+import {
+  applySSEEvent,
+  createInitialTurnState,
+  extractLatestTrackedOrderFromMessages,
+} from "../chatState.ts";
 
 test("applySSEEvent updates tool activity, cart, preview, tokens without duplication", () => {
   let state = createInitialTurnState("tmp-1", null, null, null, null);
@@ -257,4 +261,131 @@ test("applySSEEvent clears stale preview when place_order reports expired or use
     });
     assert.equal(state.orderPreview, null, `expected preview cleared for ${errorCode}`);
   }
+});
+
+test("applySSEEvent syncs trackedOrder from rejected cancel_order and ignores stale snapshots", () => {
+  const baseOrder = {
+    order_id: "ORD-SYNC-1",
+    restaurant_id: "R001",
+    restaurant_name: "Chaat Hub 1",
+    items: [],
+    item_count: 1,
+    subtotal: 286,
+    delivery_fee: 0,
+    tax: 0,
+    total: 286,
+    currency: "INR",
+    distance_km: 2,
+    eta_minutes: 20,
+    delivery_address: "Hyderabad",
+    placed_at: "2026-12-23T10:00:00Z",
+    accepted_at: "2026-12-23T10:00:20Z",
+    preparing_at: "2026-12-23T10:00:45Z",
+    out_for_delivery_at: null,
+    delivered_at: null,
+    cancelled_at: null,
+    cancel_reason: null,
+    updated_at: "2026-12-23T10:00:45Z",
+  };
+
+  const preparingOrder = {
+    ...baseOrder,
+    status: "PREPARING",
+    timeline: [
+      { stage: "PLACED", completed: true, timestamp: "2026-12-23T10:00:00Z" },
+      { stage: "ACCEPTED", completed: true, timestamp: "2026-12-23T10:00:20Z" },
+      { stage: "PREPARING", completed: true, timestamp: "2026-12-23T10:00:45Z" },
+      { stage: "OUT_FOR_DELIVERY", completed: false, timestamp: null },
+      { stage: "DELIVERED", completed: false, timestamp: null },
+    ],
+  };
+
+  const ofdOrder = {
+    ...baseOrder,
+    status: "OUT_FOR_DELIVERY",
+    out_for_delivery_at: "2026-12-23T10:03:00Z",
+    updated_at: "2026-12-23T10:03:00Z",
+    timeline: [
+      { stage: "PLACED", completed: true, timestamp: "2026-12-23T10:00:00Z" },
+      { stage: "ACCEPTED", completed: true, timestamp: "2026-12-23T10:00:20Z" },
+      { stage: "PREPARING", completed: true, timestamp: "2026-12-23T10:00:45Z" },
+      { stage: "OUT_FOR_DELIVERY", completed: true, timestamp: "2026-12-23T10:03:00Z" },
+      { stage: "DELIVERED", completed: false, timestamp: null },
+    ],
+  };
+
+  let state = createInitialTurnState("tmp-sync", "conv-1", null, null, preparingOrder);
+
+  // Rejected cancel_order carries authoritative OUT_FOR_DELIVERY snapshot in details.order.
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "cancel_order",
+      ok: false,
+      is_error: true,
+      summary: "cancel_order failed: Order cannot be cancelled while in status 'OUT_FOR_DELIVERY'.",
+      data: {
+        error_code: "NOT_CANCELLABLE",
+        message: "Order cannot be cancelled while in status 'OUT_FOR_DELIVERY'.",
+        details: {
+          order_id: "ORD-SYNC-1",
+          status: "OUT_FOR_DELIVERY",
+          order: ofdOrder,
+        },
+      },
+    },
+  });
+  assert.equal(state.trackedOrder?.status, "OUT_FOR_DELIVERY");
+  assert.equal(
+    state.trackedOrder?.timeline.find((e) => e.stage === "OUT_FOR_DELIVERY")?.completed,
+    true,
+  );
+
+  // A stale PREPARING track_order snapshot must NOT regress OUT_FOR_DELIVERY back to PREPARING.
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 2,
+      tool_name: "track_order",
+      ok: true,
+      is_error: false,
+      summary: "stale",
+      data: preparingOrder,
+    },
+  });
+  assert.equal(state.trackedOrder?.status, "OUT_FOR_DELIVERY");
+
+  // Reloading conversation history recovers OUT_FOR_DELIVERY from the rejected cancel_order trace.
+  const recovered = extractLatestTrackedOrderFromMessages([
+    {
+      id: "m1",
+      role: "assistant",
+      content: "Tracking.",
+      created_at: "2026-12-23T10:01:00Z",
+      tool_traces: [
+        { step: 1, tool_name: "track_order", status: "success", is_error: false, data: preparingOrder },
+      ],
+    },
+    {
+      id: "m2",
+      role: "assistant",
+      content: "Cannot cancel.",
+      created_at: "2026-12-23T10:03:05Z",
+      tool_traces: [
+        {
+          step: 1,
+          tool_name: "cancel_order",
+          status: "error",
+          is_error: true,
+          data: {
+            error_code: "NOT_CANCELLABLE",
+            message: "Cannot cancel.",
+            details: { order_id: "ORD-SYNC-1", status: "OUT_FOR_DELIVERY", order: ofdOrder },
+          },
+        },
+      ],
+    },
+  ]);
+  assert.equal(recovered?.status, "OUT_FOR_DELIVERY");
 });

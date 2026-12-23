@@ -62,6 +62,64 @@ function isOrderPreview(data: Record<string, unknown>): data is Record<string, u
   );
 }
 
+const STAGE_RANK: Record<string, number> = {
+  PLACED: 0,
+  ACCEPTED: 1,
+  PREPARING: 2,
+  OUT_FOR_DELIVERY: 3,
+  DELIVERED: 4,
+  CANCELLED: 5,
+};
+
+function mergeTrackedOrder(
+  current: TrackedOrder | null,
+  incoming: TrackedOrder,
+): TrackedOrder {
+  // Different order -> replace immediately with the latest selected/placed order.
+  if (!current || current.order_id !== incoming.order_id) {
+    return incoming;
+  }
+  // Never regress a terminal order back to a non-terminal state.
+  if (
+    (current.status === "CANCELLED" || current.status === "DELIVERED") &&
+    incoming.status !== current.status
+  ) {
+    return current;
+  }
+  const currentRank = STAGE_RANK[current.status] ?? -1;
+  const incomingRank = STAGE_RANK[incoming.status] ?? -1;
+  if (incomingRank < currentRank) {
+    return current;
+  }
+  if (incomingRank === currentRank && current.updated_at && incoming.updated_at) {
+    const curMs = Date.parse(current.updated_at);
+    const incMs = Date.parse(incoming.updated_at);
+    if (Number.isFinite(curMs) && Number.isFinite(incMs) && incMs < curMs) {
+      return current;
+    }
+  }
+  return incoming;
+}
+
+function extractOrderFromCancelError(
+  payload: Record<string, unknown>,
+): TrackedOrder | null {
+  const details = payload.details;
+  if (!details || typeof details !== "object" || Array.isArray(details)) {
+    return null;
+  }
+  const orderObj = (details as Record<string, unknown>).order;
+  if (
+    orderObj &&
+    typeof orderObj === "object" &&
+    !Array.isArray(orderObj) &&
+    isTrackedOrder(orderObj as Record<string, unknown>)
+  ) {
+    return orderObj as TrackedOrder;
+  }
+  return null;
+}
+
 function isTrackedOrder(data: Record<string, unknown>): data is Record<string, unknown> & TrackedOrder {
   return (
     typeof data.order_id === "string" &&
@@ -168,11 +226,11 @@ export function applySSEEvent(
             restaurant: null,
           };
           if (isTrackedOrder(payload)) {
-            nextTrackedOrder = payload;
+            nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, payload);
           }
         } else if (toolName === "track_order" || toolName === "cancel_order") {
           if (isTrackedOrder(payload)) {
-            nextTrackedOrder = payload;
+            nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, payload);
           }
         }
       } else if (isError && toolName === "place_order" && payload) {
@@ -185,6 +243,12 @@ export function applySSEEvent(
         ) {
           // Clear dead preview so user sees they must generate a fresh preview.
           nextPreview = null;
+        }
+      } else if (isError && toolName === "cancel_order" && payload) {
+        // Backend includes the authoritative latest order snapshot on NOT_CANCELLABLE.
+        const latestOrder = extractOrderFromCancelError(payload);
+        if (latestOrder) {
+          nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, latestOrder);
         }
       }
 
@@ -306,14 +370,20 @@ export function extractLatestTrackedOrderFromMessages(
   for (const msg of messages) {
     if (msg.role !== "assistant") continue;
     for (const trace of msg.tool_traces ?? []) {
-      if (trace.is_error || !trace.data) continue;
+      if (!trace.data) continue;
       if (
+        !trace.is_error &&
         (trace.tool_name === "place_order" ||
           trace.tool_name === "track_order" ||
           trace.tool_name === "cancel_order") &&
         isTrackedOrder(trace.data)
       ) {
-        latest = trace.data;
+        latest = mergeTrackedOrder(latest, trace.data);
+      } else if (trace.is_error && trace.tool_name === "cancel_order") {
+        const synced = extractOrderFromCancelError(trace.data);
+        if (synced) {
+          latest = mergeTrackedOrder(latest, synced);
+        }
       }
     }
   }
