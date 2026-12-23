@@ -554,3 +554,111 @@ async def test_gemini_provider_logs_redacted_exception_and_classifies_auth_error
     assert "twg_secret_token_1234567890abcdef" not in log_text
     assert "supersecret" not in log_text
     assert "[REDACTED]" in log_text
+
+
+@pytest.mark.asyncio
+async def test_gemini_35_flash_lite_thought_signature_grouping_and_config():
+    """Verify Gemini 3.5 Flash-Lite multi-step tool loop, IDs, signatures, and config."""
+    gem = GeminiProvider(api_key="dummy-key-not-used")
+    assert gem._model == "gemini-3.5-flash-lite"
+
+    captured_calls: list[dict] = []
+
+    async def fake_generate_content(*, model, contents, config):
+        captured_calls.append({"model": model, "contents": contents, "config": config})
+        if len(captured_calls) == 1:
+            return SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            parts=[
+                                SimpleNamespace(
+                                    text=None,
+                                    function_call=SimpleNamespace(
+                                        id="gfc_1",
+                                        name="search_restaurants",
+                                        args={"city": "Hyderabad"},
+                                    ),
+                                    thought_signature=b"sig-opaque-1",
+                                ),
+                                SimpleNamespace(
+                                    text=None,
+                                    function_call=SimpleNamespace(
+                                        id="gfc_2",
+                                        name="view_cart",
+                                        args={},
+                                    ),
+                                    thought_signature=b"sig-opaque-2",
+                                ),
+                            ]
+                        )
+                    )
+                ]
+            )
+        return SimpleNamespace(
+            candidates=[
+                SimpleNamespace(
+                    content=SimpleNamespace(
+                        parts=[SimpleNamespace(text="Here are your results.", function_call=None)]
+                    )
+                )
+            ]
+        )
+
+    gem._client = SimpleNamespace(
+        aio=SimpleNamespace(models=SimpleNamespace(generate_content=fake_generate_content))
+    )
+
+    tools = [
+        DiscoveredMCPTool(name="search_restaurants", description="Search", input_schema={"type": "object", "properties": {}}),
+        DiscoveredMCPTool(name="view_cart", description="View", input_schema={"type": "object", "properties": {}}),
+    ]
+
+    # Step 1: initial user request (with a trailing stale model turn that must be stripped)
+    first_resp = await gem.generate(
+        system_prompt="sys",
+        messages=[
+            LLMMessage(role="user", content="Find veg restaurants and show cart"),
+            LLMMessage(role="assistant", content="stale trailing model turn"),
+        ],
+        tools=tools,
+    )
+    assert captured_calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert captured_calls[0]["contents"][-1].role == "user"
+
+    cfg = captured_calls[0]["config"]
+    assert cfg.frequency_penalty is None
+    assert cfg.presence_penalty is None
+    assert cfg.thinking_config is None
+    assert cfg.temperature == 0.2
+
+    assert [c.provider_call_id for c in first_resp.tool_calls] == ["gfc_1", "gfc_2"]
+    assert [c.thought_signature for c in first_resp.tool_calls] == [b"sig-opaque-1", b"sig-opaque-2"]
+
+    # Step 2: echo model tool calls + both tool responses back
+    second_resp = await gem.generate(
+        system_prompt="sys",
+        messages=[
+            LLMMessage(role="user", content="Find veg restaurants and show cart"),
+            LLMMessage(role="assistant", content="", tool_calls=first_resp.tool_calls),
+            LLMMessage(role="tool", tool_call_id="gfc_1", tool_name="search_restaurants", content='{"total": 20}'),
+            LLMMessage(role="tool", tool_call_id="gfc_2", tool_name="view_cart", content='{"item_count": 0}'),
+        ],
+        tools=tools,
+    )
+    assert second_resp.text == "Here are your results."
+
+    sent_contents = captured_calls[1]["contents"]
+    assert [c.role for c in sent_contents] == ["user", "model", "user"]
+
+    # Model turn preserves exact FunctionCall IDs and opaque thought_signatures.
+    model_parts = sent_contents[1].parts
+    assert [p.function_call.id for p in model_parts] == ["gfc_1", "gfc_2"]
+    assert [p.function_call.name for p in model_parts] == ["search_restaurants", "view_cart"]
+    assert [p.thought_signature for p in model_parts] == [b"sig-opaque-1", b"sig-opaque-2"]
+
+    # Consecutive tool responses are grouped into ONE user turn with matching IDs and order.
+    tool_resp_parts = sent_contents[2].parts
+    assert len(tool_resp_parts) == 2
+    assert [p.function_response.id for p in tool_resp_parts] == ["gfc_1", "gfc_2"]
+    assert [p.function_response.name for p in tool_resp_parts] == ["search_restaurants", "view_cart"]

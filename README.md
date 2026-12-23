@@ -96,7 +96,7 @@ Use the included [render.yaml](render.yaml) Blueprint (or create one PostgreSQL 
 - **Environment variables to enter manually in Render Dashboard:**
   - `CORS_ORIGINS` = `https://<your-vercel-app>.vercel.app` (no trailing slash)
   - `LLM_PROVIDER` = `gemini` or `groq`
-  - `LLM_MODEL` = `gemini-2.5-flash` (for Gemini) or `llama-3.3-70b-versatile` (for Groq)
+  - `LLM_MODEL` = `gemini-3.5-flash-lite` (for Gemini) or `llama-3.3-70b-versatile` (for Groq)
   - `GEMINI_API_KEY` *or* `GROQ_API_KEY` (only the selected provider)
   - `MCP_ALLOWED_HOSTS` = leave empty unless using a custom domain (`RENDER_EXTERNAL_HOSTNAME` is auto-added)
 

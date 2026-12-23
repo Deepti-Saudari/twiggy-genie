@@ -92,7 +92,7 @@ Throughout this document:
 - **Trade-off involved:** Adds one local loopback HTTP hop (~1–3 ms) per tool call and requires careful ASGI lifespan wiring when co-hosted on one server. Easily offset by zero drift between web agent behavior and MCP behavior.
 
 ### ADR-07: LLM Integration — Thin Provider-Agnostic Tool-Calling Adapter
-- **What was decided:** **[RECOMMENDATION]** Implement a small (~120-line) async tool-calling loop (`backend/app/agent/orchestrator.py`) behind a minimal provider interface (`llm_adapter.py`) supporting OpenAI (`gpt-4.1-mini` / `gpt-4o-mini`) and Gemini (`gemini-2.5-flash`) — and Groq if desired — selectable via `LLM_PROVIDER` and `LLM_MODEL`. Default to whichever API key is provisioned first (all three SDKs are already installed locally).
+- **What was decided:** **[RECOMMENDATION]** Implement a small (~120-line) async tool-calling loop (`backend/app/agent/orchestrator.py`) behind a minimal provider interface (`llm_adapter.py`) supporting OpenAI (`gpt-4.1-mini` / `gpt-4o-mini`) and Gemini (`gemini-3.5-flash-lite`) — and Groq if desired — selectable via `LLM_PROVIDER` and `LLM_MODEL`. Default to whichever API key is provisioned first (all three SDKs are already installed locally).
 - **Why it was decided:** Avoids heavy agent-framework abstractions (LangGraph/CrewAI) that obscure tool execution, prompt boundaries, and streaming traces during a 20-minute walkthrough. Gives instant failover if one provider hits rate limits during evaluation.
 - **Alternative considered:** LangGraph / LangChain / OpenAI Agents SDK.
 - **Trade-off involved:** Requires writing ~120 lines for message history, tool-call parsing, bounded retries, and SSE event emission, but keeps total control over `<untrusted_data>` framing, `max_steps` bounds, and confirmation pauses.
@@ -370,7 +370,7 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 ### 6.2 T10 Genie AI Agent, LLM Providers & SSE Streaming (Implemented)
 - **Code layout:** `backend/app/agent/providers.py` (provider-independent `LLMProvider` ABC + `GeminiProvider` via `google-genai==1.75.0` & `GroqProvider` via `groq==1.7.0`), `backend/app/agent/mcp_bridge.py` (official Streamable HTTP MCP client), `backend/app/agent/prompts.py` (system prompt, secret redaction, `<untrusted_catalog_data>` framing), `backend/app/agent/confirmation.py` (deterministic confirmation/budget/high-value checks), `backend/app/agent/orchestrator.py` (bounded multi-turn loop), `backend/app/agent/chat_schemas.py`, `backend/app/routers/chat.py`.
 - **No direct commerce bypass:** AST test verifies `backend/app/agent/*.py` has **zero** imports of `catalog`, `cart`, `orders`, `guards`, `lifecycle`, or routers. Every tool call executes through `/mcp` via `MCPBridge` forwarding the authenticated caller's Bearer token.
-- **Provider configuration:** Set `LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, default `gemini-2.5-flash`) or `LLM_PROVIDER=groq` (`GROQ_API_KEY`, default `llama-3.3-70b-versatile`), plus optional `LLM_MODEL`, `LLM_TIMEOUT_SECONDS`, `AGENT_MAX_STEPS`, and `AGENT_MAX_HISTORY_MESSAGES`. `LLM_PROVIDER=none` requires no API key during scaffolding/testing.
+- **Provider configuration:** Set `LLM_PROVIDER=gemini` (`GEMINI_API_KEY`, default `gemini-3.5-flash-lite`) or `LLM_PROVIDER=groq` (`GROQ_API_KEY`, default `llama-3.3-70b-versatile`), plus optional `LLM_MODEL`, `LLM_TIMEOUT_SECONDS`, `AGENT_MAX_STEPS`, and `AGENT_MAX_HISTORY_MESSAGES`. `LLM_PROVIDER=none` requires no API key during scaffolding/testing.
 - **Endpoints (all require valid Bearer auth):**
   - `POST /api/chat` — SSE (`text/event-stream`) emitting `conversation`, `tool_call`, `tool_result`, `cart_updated`, `order_preview`, `clarification`, `token`, `done`, and `error` events. Checks `request.is_disconnected()` cleanly; redacts token-like values before streaming or persisting.
   - `GET /api/conversations` & `GET /api/conversations/{conversation_id}` — Owner-only conversation history and sanitized tool traces (`404` for unknown or foreign IDs).
@@ -576,7 +576,7 @@ stateDiagram-v2
 | `MCP_BACKEND_TIMEOUT_SECONDS` | MCP | Default `15.0` |
 | `MCP_ALLOWED_HOSTS` | MCP | Optional comma-separated extra `Host` headers (`RENDER_EXTERNAL_HOSTNAME` auto-added) |
 | `LLM_PROVIDER` | Agent | `none` \| `gemini` \| `groq` (default `none`; no key required for tests/scaffolding) |
-| `LLM_MODEL` | Agent | Provider model override (defaults: `gemini-2.5-flash` / `llama-3.3-70b-versatile`) |
+| `LLM_MODEL` | Agent | Provider model override (defaults: `gemini-3.5-flash-lite` / `llama-3.3-70b-versatile`) |
 | `LLM_TIMEOUT_SECONDS` | Agent | Default `30.0` |
 | `AGENT_MAX_STEPS` | Agent | Default `8` |
 | `AGENT_MAX_HISTORY_MESSAGES` | Agent | Default `20` |

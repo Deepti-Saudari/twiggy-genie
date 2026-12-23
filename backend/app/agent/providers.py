@@ -43,6 +43,8 @@ class LLMToolCall:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    provider_call_id: str | None = None
+    thought_signature: bytes | None = None
 
 
 @dataclass(frozen=True)
@@ -197,7 +199,7 @@ class LLMProvider(ABC):
 class GeminiProvider(LLMProvider):
     """Official ``google-genai`` SDK adapter with native function calling."""
 
-    DEFAULT_MODEL = "gemini-2.5-flash"
+    DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
     def __init__(
         self,
@@ -237,7 +239,10 @@ class GeminiProvider(LLMProvider):
         genai_tools = [types.Tool(function_declarations=declarations)] if declarations else None
 
         contents: list[types.Content] = []
-        for msg in messages:
+        provider_id_by_call_id: dict[str, str] = {}
+        i = 0
+        while i < len(messages):
+            msg = messages[i]
             if msg.role == "user":
                 contents.append(
                     types.Content(
@@ -245,31 +250,56 @@ class GeminiProvider(LLMProvider):
                         parts=[types.Part.from_text(text=msg.content)],
                     )
                 )
+                i += 1
             elif msg.role == "assistant":
                 parts: list[types.Part] = []
                 if msg.content:
                     parts.append(types.Part.from_text(text=msg.content))
                 for call in msg.tool_calls:
-                    parts.append(
-                        types.Part.from_function_call(
-                            name=call.name,
-                            args=call.arguments,
-                        )
-                    )
+                    fc_kwargs: dict[str, Any] = {
+                        "name": call.name,
+                        "args": call.arguments,
+                    }
+                    if call.provider_call_id:
+                        fc_kwargs["id"] = call.provider_call_id
+                        provider_id_by_call_id[call.call_id] = call.provider_call_id
+                    part_kwargs: dict[str, Any] = {
+                        "function_call": types.FunctionCall(**fc_kwargs),
+                    }
+                    if call.thought_signature is not None:
+                        part_kwargs["thought_signature"] = call.thought_signature
+                    parts.append(types.Part(**part_kwargs))
                 if parts:
                     contents.append(types.Content(role="model", parts=parts))
+                i += 1
             elif msg.role == "tool":
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[
-                            types.Part.from_function_response(
-                                name=msg.tool_name or "tool",
-                                response={"result": msg.content},
-                            )
-                        ],
+                # Group consecutive tool responses into one user Content turn in exact order.
+                tool_parts: list[types.Part] = []
+                while i < len(messages) and messages[i].role == "tool":
+                    tmsg = messages[i]
+                    fr_kwargs: dict[str, Any] = {
+                        "name": tmsg.tool_name or "tool",
+                        "response": {"result": tmsg.content},
+                    }
+                    if tmsg.tool_call_id and tmsg.tool_call_id in provider_id_by_call_id:
+                        fr_kwargs["id"] = provider_id_by_call_id[tmsg.tool_call_id]
+                    tool_parts.append(
+                        types.Part(function_response=types.FunctionResponse(**fr_kwargs))
                     )
-                )
+                    i += 1
+                if tool_parts:
+                    contents.append(types.Content(role="user", parts=tool_parts))
+            else:
+                i += 1
+
+        # Gemini 3.x GenerateContent requires requests not end with a trailing model turn.
+        while contents and contents[-1].role == "model":
+            contents.pop()
+        if not contents:
+            raise LLMProviderError(
+                "MALFORMED_MODEL_RESPONSE",
+                "Cannot send a conversation turn without a user or tool message.",
+            )
 
         config = types.GenerateContentConfig(
             system_instruction=system_prompt,
@@ -307,11 +337,19 @@ class GeminiProvider(LLMProvider):
                 fc = getattr(part, "function_call", None)
                 if fc is not None and getattr(fc, "name", None):
                     call_args = _parse_tool_arguments(getattr(fc, "args", None), fc.name)
+                    raw_id = getattr(fc, "id", None)
+                    provider_call_id = str(raw_id) if raw_id else None
+                    raw_sig = getattr(part, "thought_signature", None)
+                    thought_signature = (
+                        raw_sig if isinstance(raw_sig, bytes) else None
+                    )
                     tool_calls.append(
                         LLMToolCall(
-                            call_id=getattr(fc, "id", None) or f"call_{uuid4().hex[:10]}",
+                            call_id=provider_call_id or f"call_{uuid4().hex[:10]}",
                             name=str(fc.name),
                             arguments=call_args,
+                            provider_call_id=provider_call_id,
+                            thought_signature=thought_signature,
                         )
                     )
         else:
