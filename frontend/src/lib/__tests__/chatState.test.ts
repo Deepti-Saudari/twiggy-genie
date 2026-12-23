@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { applySSEEvent, createInitialTurnState } from "../chatState.ts";
+
+test("applySSEEvent updates tool activity, cart, preview, tokens without duplication", () => {
+  let state = createInitialTurnState("tmp-1", null, null, null, null);
+
+  state = applySSEEvent(state, {
+    event: "conversation",
+    data: { conversation_id: "conv-1", is_new: true },
+  });
+  assert.equal(state.conversationId, "conv-1");
+  assert.equal(state.isNewConversation, true);
+
+  state = applySSEEvent(state, {
+    event: "tool_call",
+    data: { step: 1, tool_name: "add_to_cart", arguments: { dish_id: "D0001", quantity: 2 } },
+  });
+  assert.equal(state.assistantMessage.tool_traces.length, 1);
+  assert.equal(state.assistantMessage.tool_traces[0].status, "running");
+
+  const cartPayload = {
+    restaurant: {
+      id: "R001",
+      name: "Chaat Hub 1",
+      city: "Bengaluru",
+      cuisine: "South Indian",
+      open_hours: "10:00-23:00",
+      is_open: true,
+      is_orderable_now: true,
+    },
+    items: [
+      {
+        dish_id: "D0001",
+        name: "Mysore Masala Dosa",
+        quantity: 2,
+        unit_price: 343,
+        item_subtotal: 686,
+      },
+    ],
+    item_count: 2,
+    subtotal: 686,
+  };
+
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "add_to_cart",
+      ok: true,
+      is_error: false,
+      summary: "Cart has 2 item(s), subtotal ₹686.",
+      data: cartPayload,
+    },
+  });
+  assert.equal(state.assistantMessage.tool_traces.length, 1);
+  assert.equal(state.assistantMessage.tool_traces[0].status, "success");
+  assert.equal(state.cart?.subtotal, 686);
+
+  const previewPayload = {
+    confirmation_id: "cnf_test_123",
+    expires_at: "2026-12-23T12:00:00Z",
+    restaurant: cartPayload.restaurant,
+    items: cartPayload.items,
+    item_count: 2,
+    subtotal: 686,
+    delivery_fee: 0,
+    tax: 0,
+    total: 686,
+    currency: "INR",
+    distance_km: 4.1,
+    prep_minutes: 10,
+    travel_minutes: 15,
+    eta_minutes: 25,
+    coords_source: "city_center_fallback",
+    delivery_address: "Bengaluru, India",
+    budget_limit: 500,
+    over_budget: true,
+    budget_acknowledgement_required: false,
+    budget_acknowledged: true,
+    requires_high_value_confirm: false,
+    high_value_threshold_inr: 2000,
+    warnings: [],
+  };
+
+  state = applySSEEvent(state, { event: "order_preview", data: previewPayload });
+  assert.equal(state.orderPreview?.confirmation_id, "cnf_test_123");
+
+  state = applySSEEvent(state, {
+    event: "clarification",
+    data: { conversation_id: "conv-1", question: "Confirm order?" },
+  });
+  assert.equal(state.assistantMessage.isClarification, true);
+
+  state = applySSEEvent(state, { event: "token", data: { text: "Ready to " } });
+  state = applySSEEvent(state, { event: "token", data: { text: "place?" } });
+  state = applySSEEvent(state, {
+    event: "done",
+    data: { conversation_id: "conv-1", assistant_message_id: "msg-99", tool_call_count: 1 },
+  });
+
+  assert.equal(state.assistantMessage.content, "Ready to place?");
+  assert.equal(state.assistantMessage.id, "msg-99");
+  assert.equal(state.assistantMessage.isStreaming, false);
+  assert.equal(state.done, true);
+});
+
+test("applySSEEvent clears preview on cart change, handles place_order and errors", () => {
+  let state = createInitialTurnState(
+    "tmp-2",
+    "conv-1",
+    { items: [], item_count: 0, subtotal: 0 },
+    {
+      confirmation_id: "cnf_old",
+      expires_at: null,
+      restaurant: {
+        id: "R001",
+        name: "Chaat Hub 1",
+        city: "Bengaluru",
+        cuisine: "South Indian",
+        open_hours: "10:00-23:00",
+        is_open: true,
+        is_orderable_now: true,
+      },
+      items: [],
+      item_count: 0,
+      subtotal: 0,
+      delivery_fee: 0,
+      tax: 0,
+      total: 0,
+      currency: "INR",
+      distance_km: 1,
+      prep_minutes: 10,
+      travel_minutes: 10,
+      eta_minutes: 20,
+      coords_source: "city_center_fallback",
+      delivery_address: "Bengaluru",
+      budget_limit: null,
+      over_budget: false,
+      budget_acknowledgement_required: false,
+      budget_acknowledged: false,
+      requires_high_value_confirm: false,
+      high_value_threshold_inr: 2000,
+      warnings: [],
+    },
+    null,
+  );
+
+  // place_order tool result clears cart/preview and populates trackedOrder.
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "place_order",
+      ok: true,
+      is_error: false,
+      summary: "Order ORD-123 placed.",
+      data: {
+        order_id: "ORD-123",
+        status: "PLACED",
+        restaurant_id: "R001",
+        restaurant_name: "Chaat Hub 1",
+        items: [],
+        item_count: 1,
+        subtotal: 343,
+        delivery_fee: 0,
+        tax: 0,
+        total: 343,
+        currency: "INR",
+        distance_km: 2,
+        eta_minutes: 20,
+        delivery_address: "Bengaluru",
+        placed_at: "2026-12-23T10:00:00Z",
+        accepted_at: null,
+        preparing_at: null,
+        out_for_delivery_at: null,
+        delivered_at: null,
+        cancelled_at: null,
+        cancel_reason: null,
+        updated_at: "2026-12-23T10:00:00Z",
+        timeline: [{ stage: "PLACED", completed: true, timestamp: "2026-12-23T10:00:00Z" }],
+      },
+    },
+  });
+
+  assert.equal(state.orderPreview, null);
+  assert.equal(state.cart?.item_count, 0);
+  assert.equal(state.trackedOrder?.order_id, "ORD-123");
+  assert.equal(state.trackedOrder?.status, "PLACED");
+
+  // Error event stops streaming and records error cleanly.
+  state = applySSEEvent(state, {
+    event: "error",
+    data: { error_code: "PROVIDER_RATE_LIMIT", message: "Rate limit hit." },
+  });
+  assert.equal(state.error?.error_code, "PROVIDER_RATE_LIMIT");
+  assert.equal(state.assistantMessage.isStreaming, false);
+});

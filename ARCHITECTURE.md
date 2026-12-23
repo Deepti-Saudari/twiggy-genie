@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T08 and T10 complete; ready for T11 (Evaluation Harness) / T12 (Next.js Frontend).  
+> **Status:** Approved architecture — T01–T08, T10, and T11 (Next.js frontend) complete; ready for evaluation harness.  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -377,6 +377,19 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 - **Confirmation & prompt-injection defense:** Tool outputs are wrapped unconditionally in `<untrusted_catalog_data>` delimiters (neutralizing any embedded closing tag). The orchestrator deterministically blocks same-turn `preview_order → place_order`, missing previews, mismatched/fabricated `confirmation_id`s, declined/ambiguous replies, silent budget-overage acknowledgements, and high-value (> ₹2,000) orders lacking explicit high-value confirmation — *before* `place_order` even reaches `/mcp`, while the backend independently remains the final authority.
 - **Running locally & testing without paid keys:** Start `uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`. Automated tests inject `ScriptedLLMProvider` via FastAPI's `get_llm_provider_override` dependency hook — zero real API keys required.
 
+### 6.3 T11 Next.js + TypeScript Frontend (Implemented)
+- **Structure (`frontend/`):**
+  - `src/app/layout.tsx`, `src/app/globals.css`, `src/app/page.tsx` (session bootstrap & auth gate)
+  - `src/lib/types.ts` (TypeScript mirrors of verified FastAPI/SSE payloads), `src/lib/api.ts` (typed REST + `fetch()`/`ReadableStream` SSE client; browser talks strictly to `/api/*`, never `/mcp`), `src/lib/sse.ts` (chunk-safe SSE parser), `src/lib/chatState.ts` (pure event reducer)
+  - `src/components/AuthScreen.tsx` (Quick Demo via `/api/eval/token`, Sign In, Register), `ProfileModal.tsx` (`PATCH /api/profile` + logout), `GenieWorkspace.tsx` (conversations rail, streaming chat, mobile tabs), `ToolActivityList.tsx` (live running/success/error MCP traces), `CartPanel.tsx` (authoritative backend totals & warnings), `OrderPreviewCard.tsx` (separate budget acknowledgement, separate unchecked > ₹2,000 high-value confirmation, explicit confirm/reject/change sent through `/api/chat`), `OrderTrackerCard.tsx` (`PLACED → ACCEPTED → PREPARING → OUT_FOR_DELIVERY → DELIVERED` & `CANCELLED`)
+  - `src/lib/__tests__/sse.test.ts`, `src/lib/__tests__/chatState.test.ts` (Node 22 native test runner, zero extra deps)
+- **Environment variable (`frontend/.env.example`):** `NEXT_PUBLIC_API_BASE_URL=http://127.0.0.1:8000` (public backend origin only; never put LLM keys or internal secrets in `NEXT_PUBLIC_*`).
+- **Session & security:** Bearer tokens are kept strictly in tab-scoped `sessionStorage` (never hardcoded, never logged, cleared on logout). Frontend never computes authoritative prices, never bypasses `/api/chat` to place orders directly, and never calls `/mcp` from browser code.
+- **SSE handling:** Consumes `POST /api/chat` via `fetch()` + `ReadableStream` (`parseSSEChunk`, `flushSSEBuffer`, `consumeSSEStream`), handling split chunks, multiple events per chunk, CRLF/LF, truncated final chunks, and `AbortController` cancellations cleanly. Note: matches actual backend behavior where `token` chunks stream after the tool-calling loop settles.
+- **Local setup (two terminals):**
+  1. Backend + `/mcp`: `.\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`
+  2. Frontend: `cd frontend && npm install && npm run dev` (opens `http://localhost:3000`)
+
 ---
 
 ## 7. Confirmation-ID Security Mechanism
@@ -596,8 +609,8 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [ ] **T11. Evaluation Harness (`eval/`)** — Implement `eval/run_eval.py` (all 40 intents in `intents.json` + `eval/adversarial.json` covering `R007`–`R118` injections, `R013` closed, confirm replay/expiry, cross-user isolation, cancel). *Verify:* generates JSON + Markdown scorecard; tune prompts/guardrails until all safety metrics = 100%.
 
 ### Day 3 — Next.js Frontend, Deployment & Final Verification
-- [ ] **T12. Next.js + TypeScript Frontend Scaffold** — App Router, Tailwind, auth pages (login/register), typed API client, profile & allergen settings drawer. *Verify:* build passes, login persists Bearer token, profile updates reload cleanly.
-- [ ] **T13. Streaming Chat, Tool Traces & Live Cart UI** — Side-by-side chat stream with collapsible tool-call inspector, live cart panel (`PATCH/DELETE` edits), explicit **Confirm & Place Order** card (with extra confirmation checkbox above ₹2,000), order tracker timeline + cancel button. *Verify:* manual E2E flow covering search, clarify, allergen refusal, cart edit, preview, confirm, track, cancel.
+- [x] **T12. Next.js + TypeScript Frontend Scaffold** — App Router, responsive CSS, Quick Demo (`/api/eval/token`), Login/Register/Logout, Profile/Allergens modal, typed API client, `frontend/.env.example`. *Verify:* `npm test` (7/7), `tsc --noEmit`, and `next build` pass cleanly.
+- [x] **T13. Streaming Chat, Tool Traces & Live Cart UI** — Real `fetch()`/`ReadableStream` SSE consumer, visible MCP tool activity, live cart panel, explicit OrderPreviewCard (separate budget ack & high-value > ₹2,000 confirmation routed via `/api/chat`), OrderTrackerCard (`PLACED → DELIVERED` & `CANCELLED`). *Verify:* unit tests + production build pass.
 - [ ] **T14. Production Deployment (Render + Postgres + Vercel)** — Provision managed PostgreSQL, deploy Render web service (`/api/*` + `/mcp`), configure env vars & CORS, deploy Next.js on Vercel pointing at Render origin, verify idempotent seed. *Verify:* production `/api/health` returns `120` / `3000`; MCP Inspector passes against live `https://<host>/mcp`.
 - [ ] **T15. Final Smoke Test & Walkthrough Readiness** — Run targeted eval subset against production URL, verify zero secrets committed to Git, finalize concise `README.md` with setup, live URLs, test commands, and walkthrough talking points.
 
