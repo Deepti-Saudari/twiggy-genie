@@ -14,6 +14,7 @@ from backend.app.routers.auth import router as auth_router
 from backend.app.routers.cart import router as cart_router
 from backend.app.routers.catalog import router as catalog_router
 from backend.app.routers.chat import router as chat_router
+from backend.app.routers.health import router as health_router
 from backend.app.routers.orders import router as orders_router
 from backend.app.routers.profile import router as profile_router
 from mcp_server.client import BackendAPIClient
@@ -62,6 +63,7 @@ def create_app(*, enable_mcp: bool = True) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    application.include_router(health_router)
     application.include_router(auth_router)
     application.include_router(profile_router)
     application.include_router(catalog_router)

@@ -1,6 +1,6 @@
 # Twiggy Genie — Implementation Architecture
 
-> **Status:** Approved architecture — T01–T08, T10–T13 (backend, MCP, agent, evaluation harness, and Next.js frontend) complete; ready for MCP Inspector check and deployment.  
+> **Status:** Approved architecture — T01–T13 complete and production-ready (backend, MCP, agent, evaluation harness, Next.js frontend, Playwright E2E, dataset setup helper, `/api/health`, PostgreSQL driver, and Render/Vercel config audit). Pending only live LLM API key, MCP Inspector check, and actual cloud deployment.  
 > **Scope constraint:** Original files in `twiggy_genie_v1/` remain untouched.  
 > **Target delivery horizon:** 2–3 days (prioritising mandatory competition requirements over optional extras).
 
@@ -568,7 +568,9 @@ stateDiagram-v2
 
 | Variable | Component | Purpose / Default |
 |---|---|---|
-| `DATABASE_URL` | Backend | `sqlite:///./twiggy.db` (dev) or `postgresql+psycopg://...` (prod) |
+| `DATABASE_URL` | Backend | `sqlite:///./twiggy.db` (dev) or `postgresql+psycopg://...` (prod; `postgres://` and `postgresql://` auto-normalized) |
+| `ALLOW_SQLITE_IN_PRODUCTION` | Backend | Default `false` (`APP_ENV=production` rejects SQLite unless explicitly overridden) |
+| `RENDER_EXTERNAL_HOSTNAME` | Backend / MCP | Auto-populated by Render; automatically added to MCP `allowed_hosts` (exact and `:*`) |
 | `BACKEND_BASE_URL` | MCP + Agent | Loopback/base URL, e.g., `http://127.0.0.1:8000` |
 | `MCP_ENDPOINT_URL` | Agent | Streamable HTTP MCP URL, e.g., `http://127.0.0.1:8000/mcp` |
 | `MCP_BACKEND_TIMEOUT_SECONDS` | MCP | Default `15.0` |
@@ -623,6 +625,49 @@ Each task is small, independently testable, and ordered strictly by dependency.
 - [ ] **T14. Production Deployment (Render + Postgres + Vercel)** — Provision managed PostgreSQL, deploy Render web service (`/api/*` + `/mcp`), configure env vars & CORS, deploy Next.js on Vercel pointing at Render origin, verify idempotent seed. *Verify:* production `/api/health` returns `120` / `3000`; MCP Inspector passes against live `https://<host>/mcp`.
 - [ ] **T15. Final Smoke Test & Walkthrough Readiness** — Run targeted eval subset against production URL, verify zero secrets committed to Git, finalize concise `README.md` with setup, live URLs, test commands, and walkthrough talking points.
 
+## 16. Production Readiness, Dataset Setup & Browser E2E (T13)
+
+### Dataset Distribution & Fresh-Clone Setup
+- `twiggy_genie_v1/README.md` contains no explicit public redistribution license (`6` files, `~974 KB` total), so the raw dataset stays **untracked** in Git.
+- Use `scripts/setup_dataset.py` on any fresh clone after obtaining the official `twiggy_genie_v1` ZIP archive or folder from the competition organizers:
+  ```powershell
+  # Install from official archive, verify all 6 files/counts, and seed idempotently
+  .\.venv\Scripts\python.exe scripts/setup_dataset.py --source path\to\twiggy_genie_v1.zip --dest twiggy_genie_v1 --seed
+
+  # Verify an existing dataset directory
+  .\.venv\Scripts\python.exe scripts/setup_dataset.py --verify
+  ```
+- Rejects zip-slip path traversal and absolute archive entries before any prefix stripping, and verifies `120` restaurants, `3,000` dishes, `40` intents, unique IDs, and zero orphan foreign keys.
+
+### Playwright Browser End-to-End Tests (`frontend/e2e/`)
+- `scripts/e2e_backend.py`: Isolated backend launcher running the **real** FastAPI API, **real** `/mcp` Streamable HTTP server, and **real** `POST /api/chat` SSE endpoint on port `8001` backed by a temporary SQLite DB seeded from `twiggy_genie_v1/` (deterministic scripted LLM; test-only `GET /__e2e/orders` route exists only in this script, never in production `backend/app/main.py`).
+- `frontend/e2e/twiggy-genie.spec.ts`: Click-through verification covering demo user creation, profile modal persistence, natural-language restaurant search, real MCP tool traces, cart updates (`₹286`), order preview, **Reject** (`0` orders in DB), **Confirm & Place Order** (`1` `PLACED` order in DB + UI `OrderTrackerCard`), and logout session cleanup.
+- Run commands (Windows PowerShell):
+  ```powershell
+  cd frontend
+  npm install -D @playwright/test   # one-time
+  npx playwright install chromium   # one-time
+  npm run test:e2e
+  ```
+
+### Render Deployment Requirements (Single Service: API + Agent + `/mcp`)
+- **Build command:** `pip install -r requirements.txt` (`psycopg==3.3.10` / `psycopg-binary==3.3.10` included; `pywin32==312` scoped to `sys_platform == "win32"` for Linux builds).
+- **Start command:** `uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT`
+- **Health check path:** `GET /api/health` (checks `SELECT 1`, returns DB backend, `llm_provider`, and seeded catalog counts `120`/`3000`; returns `503` if DB unreachable).
+- **Required env vars:** `APP_ENV=production`, `DATABASE_URL=<Render PostgreSQL URL>`, `CORS_ORIGINS=https://<vercel-app>.vercel.app`, `BACKEND_BASE_URL=https://<render-app>.onrender.com`, `MCP_ENDPOINT_URL=https://<render-app>.onrender.com/mcp`, `LLM_PROVIDER=gemini|groq`, `GEMINI_API_KEY` or `GROQ_API_KEY`, and `DATASET_DIR=twiggy_genie_v1` (or seed from a secure one-off job).
+- **Database safety:** `APP_ENV=production` rejects SQLite unless `ALLOW_SQLITE_IN_PRODUCTION=true`. `init_db()` calls non-destructive `create_all()`, and order placement uses atomic conditional `UPDATE` statements compatible with PostgreSQL and SQLite.
+
+### Vercel Deployment Requirements (Next.js Frontend)
+- **Root directory:** `frontend/`
+- **Build command:** `npm run build` (`next build`)
+- **Required env var:** `NEXT_PUBLIC_API_BASE_URL=https://<render-app>.onrender.com` (no trailing slash).
+- **Security check:** Zero secrets in `NEXT_PUBLIC_*`, zero direct browser-to-`/mcp` calls, and zero direct order-placement bypass routes.
+
+### Known Limitations (Pre-Deployment)
+- No local `GEMINI_API_KEY` or `GROQ_API_KEY` is configured, so live LLM smoke testing has not been executed yet; deterministic mock evaluation (`30/30`) and Playwright E2E (`1/1`) remain the verified baseline.
+- `frontend/src/lib/api.ts` falls back to `http://127.0.0.1:8000` only when `NEXT_PUBLIC_API_BASE_URL` is unset (Vercel must explicitly configure the Render HTTPS origin).
+- Manual MCP Inspector check (`T09`) remains pending before/alongside production verification.
+
 ---
 
-*End of architecture blueprint. Waiting for approval and answers to Section 13 before starting T01.*
+*End of architecture blueprint.*

@@ -32,7 +32,7 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Node / Next.js / Vercel
+# Node / Next.js / Vercel / Playwright
 node_modules/
 .next/
 out/
@@ -40,6 +40,8 @@ dist/
 .vercel/
 *.tsbuildinfo
 frontend/next-env.d.ts
+frontend/test-results/
+frontend/playwright-report/
 npm-debug.log*
 pnpm-debug.log*
 yarn-error.log*

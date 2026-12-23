@@ -32,6 +32,7 @@ class Settings(BaseSettings):
 
     # --- Database (SQLite locally; PostgreSQL in production) ---
     database_url: str = "sqlite:///./twiggy.db"
+    allow_sqlite_in_production: bool = False
     sql_echo: bool = False
 
     # --- Service URLs (single Render service hosts API + /mcp) ---
@@ -146,6 +147,20 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
+    def validate_production_database(self) -> "Settings":
+        """Prevent accidental ephemeral SQLite deployments in production."""
+        if (
+            self.app_env == "production"
+            and self.is_sqlite
+            and not self.allow_sqlite_in_production
+        ):
+            raise ValueError(
+                "APP_ENV=production requires PostgreSQL (DATABASE_URL). "
+                "Set ALLOW_SQLITE_IN_PRODUCTION=true only for intentional ephemeral demos."
+            )
+        return self
+
+    @model_validator(mode="after")
     def validate_lifecycle_order(self) -> "Settings":
         """Ensure simulated order status thresholds are monotonically non-decreasing."""
         if not (
@@ -188,6 +203,8 @@ class Settings(BaseSettings):
             host = self.render_external_hostname.strip()
             if host and host not in hosts:
                 hosts.append(host)
+            if host and f"{host}:*" not in hosts:
+                hosts.append(f"{host}:*")
         return hosts
 
 
