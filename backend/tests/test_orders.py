@@ -438,9 +438,12 @@ def test_order_listing_detail_isolation_and_lifecycle_transitions(order_env):
     oid = placed.order_id
     assert placed.status == "PLACED"
 
-    # Ownership isolation
+    # Ownership isolation & no-store cache header
     assert client.get("/api/orders", headers=alice_h).json()["total"] == 1
     assert client.get("/api/orders", headers=bob_h).json()["total"] == 0
+    alice_detail = client.get(f"/api/orders/{oid}", headers=alice_h)
+    assert alice_detail.status_code == 200
+    assert alice_detail.headers.get("cache-control") == "no-store"
     assert client.get(f"/api/orders/{oid}", headers=bob_h).status_code == 404
     assert client.post(f"/api/orders/{oid}/cancel", json={}, headers=bob_h).status_code == 404
 

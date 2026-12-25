@@ -71,6 +71,7 @@ async def chat_stream(
                 message=payload.message,
                 conversation_id=payload.conversation_id,
                 confirmation_id=payload.confirmation_id,
+                track_order_id=payload.track_order_id,
                 settings=settings,
                 provider=provider_override,
             ):

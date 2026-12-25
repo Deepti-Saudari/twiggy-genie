@@ -17,6 +17,8 @@ export interface StreamTurnState {
   cart: CartSnapshot | null;
   orderPreview: OrderPreviewPayload | null;
   trackedOrder: TrackedOrder | null;
+  orderLastCheckedAt: string | null;
+  orderStatusUnchanged: boolean | null;
   error: { error_code: string; message: string } | null;
   done: boolean;
   assistantMessageId: string | null;
@@ -28,6 +30,7 @@ export function createInitialTurnState(
   currentCart: CartSnapshot | null,
   currentPreview: OrderPreviewPayload | null,
   currentTrackedOrder: TrackedOrder | null,
+  orderLastCheckedAt: string | null = null,
 ): StreamTurnState {
   return {
     conversationId: existingConversationId,
@@ -43,6 +46,8 @@ export function createInitialTurnState(
     cart: currentCart,
     orderPreview: currentPreview,
     trackedOrder: currentTrackedOrder,
+    orderLastCheckedAt,
+    orderStatusUnchanged: null,
     error: null,
     done: false,
     assistantMessageId: null,
@@ -207,6 +212,8 @@ export function applySSEEvent(
       let nextCart = state.cart;
       let nextPreview = state.orderPreview;
       let nextTrackedOrder = state.trackedOrder;
+      let nextOrderLastCheckedAt = state.orderLastCheckedAt;
+      let nextOrderStatusUnchanged = state.orderStatusUnchanged;
 
       if (!isError && payload) {
         if (toolName === "view_cart" || toolName === "add_to_cart") {
@@ -227,10 +234,20 @@ export function applySSEEvent(
           };
           if (isTrackedOrder(payload)) {
             nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, payload);
+            nextOrderLastCheckedAt = new Date().toISOString();
+            nextOrderStatusUnchanged = false;
           }
         } else if (toolName === "track_order" || toolName === "cancel_order") {
           if (isTrackedOrder(payload)) {
+            const prevSameOrder =
+              nextTrackedOrder && nextTrackedOrder.order_id === payload.order_id
+                ? nextTrackedOrder
+                : null;
             nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, payload);
+            nextOrderLastCheckedAt = new Date().toISOString();
+            nextOrderStatusUnchanged = prevSameOrder
+              ? prevSameOrder.status === nextTrackedOrder.status
+              : false;
           }
         }
       } else if (isError && toolName === "place_order" && payload) {
@@ -248,7 +265,15 @@ export function applySSEEvent(
         // Backend includes the authoritative latest order snapshot on NOT_CANCELLABLE.
         const latestOrder = extractOrderFromCancelError(payload);
         if (latestOrder) {
+          const prevSameOrder =
+            nextTrackedOrder && nextTrackedOrder.order_id === latestOrder.order_id
+              ? nextTrackedOrder
+              : null;
           nextTrackedOrder = mergeTrackedOrder(nextTrackedOrder, latestOrder);
+          nextOrderLastCheckedAt = new Date().toISOString();
+          nextOrderStatusUnchanged = prevSameOrder
+            ? prevSameOrder.status === nextTrackedOrder.status
+            : false;
         }
       }
 
@@ -261,6 +286,8 @@ export function applySSEEvent(
         cart: nextCart,
         orderPreview: nextPreview,
         trackedOrder: nextTrackedOrder,
+        orderLastCheckedAt: nextOrderLastCheckedAt,
+        orderStatusUnchanged: nextOrderStatusUnchanged,
       };
     }
 

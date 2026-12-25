@@ -199,6 +199,7 @@ export async function streamChatMessage(params: {
   message: string;
   conversationId: string | null;
   confirmationId?: string | null;
+  trackOrderId?: string | null;
   onEvent: (event: ParsedSSEEvent) => void;
   signal?: AbortSignal;
 }): Promise<void> {
@@ -210,6 +211,9 @@ export async function streamChatMessage(params: {
     };
     if (params.confirmationId) {
       body.confirmation_id = params.confirmationId;
+    }
+    if (params.trackOrderId) {
+      body.track_order_id = params.trackOrderId;
     }
     res = await fetch(`${API_BASE_URL}/api/chat`, {
       method: "POST",

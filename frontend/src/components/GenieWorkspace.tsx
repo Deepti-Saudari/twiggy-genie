@@ -64,6 +64,8 @@ export function GenieWorkspace({
   const [cart, setCart] = useState<CartSnapshot | null>(null);
   const [orderPreview, setOrderPreview] = useState<OrderPreviewPayload | null>(null);
   const [trackedOrder, setTrackedOrder] = useState<TrackedOrder | null>(null);
+  const [orderLastCheckedAt, setOrderLastCheckedAt] = useState<string | null>(null);
+  const [orderStatusUnchanged, setOrderStatusUnchanged] = useState<boolean | null>(null);
 
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
@@ -124,7 +126,10 @@ export function GenieWorkspace({
       setActiveConvId(detail.id);
       setMessages(loadedMessages);
       setOrderPreview(extractLatestPreviewFromMessages(loadedMessages));
-      setTrackedOrder(extractLatestTrackedOrderFromMessages(loadedMessages));
+      const recoveredOrder = extractLatestTrackedOrderFromMessages(loadedMessages);
+      setTrackedOrder(recoveredOrder);
+      setOrderLastCheckedAt(recoveredOrder?.updated_at ?? null);
+      setOrderStatusUnchanged(null);
       const latestCart = await fetchCart(token);
       setCart(latestCart);
       setMobilePane("chat");
@@ -144,6 +149,7 @@ export function GenieWorkspace({
     setActiveConvId(null);
     setMessages([]);
     setOrderPreview(null);
+    setOrderStatusUnchanged(null);
     setErrorBanner(null);
     setSidebarOpen(false);
     setMobilePane("chat");
@@ -152,7 +158,7 @@ export function GenieWorkspace({
 
   async function sendMessage(
     rawText: string,
-    options?: { confirmationId?: string | null },
+    options?: { confirmationId?: string | null; trackOrderId?: string | null },
   ) {
     const text = rawText.trim();
     if (!text || isStreaming || sendingRef.current) return;
@@ -176,6 +182,7 @@ export function GenieWorkspace({
       cart,
       orderPreview,
       trackedOrder,
+      orderLastCheckedAt,
     );
 
     setMessages((prev) => [...prev, userMsg, turnState.assistantMessage]);
@@ -190,6 +197,7 @@ export function GenieWorkspace({
         message: text,
         conversationId: activeConvId,
         confirmationId: options?.confirmationId ?? null,
+        trackOrderId: options?.trackOrderId ?? null,
         signal: controller.signal,
         onEvent: (evt) => {
           turnState = applySSEEvent(turnState, evt);
@@ -199,6 +207,8 @@ export function GenieWorkspace({
           setCart(turnState.cart);
           setOrderPreview(turnState.orderPreview);
           setTrackedOrder(turnState.trackedOrder);
+          setOrderLastCheckedAt(turnState.orderLastCheckedAt);
+          setOrderStatusUnchanged(turnState.orderStatusUnchanged);
           if (turnState.error) {
             setErrorBanner(`${turnState.error.message} (${turnState.error.error_code})`);
           }
@@ -505,6 +515,11 @@ export function GenieWorkspace({
           <OrderTrackerCard
             order={trackedOrder}
             busy={isStreaming}
+            lastCheckedAt={orderLastCheckedAt}
+            statusUnchanged={orderStatusUnchanged}
+            onRefreshStatus={(orderId) =>
+              void sendMessage(`Track my order ${orderId}`, { trackOrderId: orderId })
+            }
             onAskGenie={(prompt) => void sendMessage(prompt)}
           />
           {latestTraces.length > 0 && (

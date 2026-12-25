@@ -307,6 +307,7 @@ async def run_agent_turn(
     conversation_id: str | None,
     settings: Settings,
     confirmation_id: str | None = None,
+    track_order_id: str | None = None,
     provider: LLMProvider | None = None,
     mcp_bridge_factory: Callable[[str, str], MCPBridge] | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
@@ -344,11 +345,17 @@ async def run_agent_turn(
     session.commit()
 
     # Resolve provider cleanly without leaking credentials.
-    # Direct button confirmation (with verified confirmation_id from a prior turn)
-    # executes place_order through /mcp without requiring another LLM round-trip.
+    # Direct button confirmation (confirmation_id) or deterministic Refresh Status
+    # (track_order_id) execute strictly through /mcp with the caller's Bearer token,
+    # without requiring another LLM round-trip.
     requested_confirmation_id = (confirmation_id or "").strip() or None
+    requested_track_order_id = (track_order_id or "").strip() or None
     active_provider = provider
-    if active_provider is None and requested_confirmation_id is None:
+    if (
+        active_provider is None
+        and requested_confirmation_id is None
+        and requested_track_order_id is None
+    ):
         try:
             active_provider = build_llm_provider(settings)
         except LLMProviderError as exc:
@@ -380,7 +387,55 @@ async def run_agent_turn(
             discovered_tools = await bridge.list_tools()
             allowed_tool_names = {tool.name for tool in discovered_tools}
 
-            if requested_confirmation_id is not None:
+            if requested_track_order_id is not None:
+                direct_args = {"order_id": requested_track_order_id}
+                safe_args = sanitize_value(direct_args)
+                yield _make_sse_event(
+                    "tool_call",
+                    {"step": 1, "tool_name": "track_order", "arguments": safe_args},
+                )
+                if "track_order" not in allowed_tool_names:
+                    err_msg = "Tool 'track_order' is not available on this MCP server."
+                    tool_result = MCPToolResult(
+                        tool_name="track_order",
+                        is_error=True,
+                        data={"error_code": "UNKNOWN_TOOL", "message": err_msg},
+                        summary=f"track_order blocked: {err_msg}",
+                    )
+                    final_text = err_msg
+                else:
+                    tool_result = await bridge.call_tool("track_order", direct_args)
+                    if not tool_result.is_error:
+                        oid = str(tool_result.data.get("order_id") or requested_track_order_id)
+                        status_val = str(tool_result.data.get("status") or "UNKNOWN")
+                        final_text = f"Order {oid} status: {status_val}."
+                    else:
+                        final_text = str(
+                            tool_result.data.get("message")
+                            or "Could not retrieve status for that order."
+                        )
+
+                trace_entry = {
+                    "step": 1,
+                    "tool_name": "track_order",
+                    "arguments": safe_args,
+                    "is_error": tool_result.is_error,
+                    "summary": redact_secrets(tool_result.summary),
+                    "data": sanitize_value(tool_result.data),
+                }
+                tool_traces.append(trace_entry)
+                yield _make_sse_event(
+                    "tool_result",
+                    {
+                        "step": 1,
+                        "tool_name": "track_order",
+                        "ok": not tool_result.is_error,
+                        "is_error": tool_result.is_error,
+                        "summary": trace_entry["summary"],
+                        "data": trace_entry["data"],
+                    },
+                )
+            elif requested_confirmation_id is not None:
                 direct_args = {
                     "confirmation_id": requested_confirmation_id,
                     "confirm_high_value": bool(

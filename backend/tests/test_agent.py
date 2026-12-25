@@ -771,3 +771,116 @@ def test_confirmation_reuse_button_click_duplicate_and_expiry(live_agent_env):
         with session_scope(factory) as db:
             orders = db.scalars(select(Order).where(Order.user_id == user["user"]["id"])).all()
             assert len(orders) == 1
+
+
+def test_track_order_id_fast_path_auth_progression_and_terminal_state(live_agent_env):
+    """Verify deterministic Refresh Status invokes /mcp track_order with full isolation."""
+    from datetime import timedelta
+    from sqlalchemy import select
+    from backend.app.db import session_scope, utcnow
+    from backend.app.models import Order
+
+    base_url, factory, provider = live_agent_env
+
+    with httpx.Client(timeout=20.0) as http:
+        alice = http.post(
+            f"{base_url}/api/eval/token",
+            json={"profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000}},
+        ).json()
+        bob = http.post(
+            f"{base_url}/api/eval/token",
+            json={"profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 1000}},
+        ).json()
+        alice_h = {"Authorization": f"Bearer {alice['token']}"}
+        bob_h = {"Authorization": f"Bearer {bob['token']}"}
+
+        # Reject mutually exclusive fast-path fields.
+        bad = http.post(
+            f"{base_url}/api/chat",
+            json={
+                "message": "check",
+                "confirmation_id": "cnf_1",
+                "track_order_id": "ORD-1",
+            },
+            headers=alice_h,
+        )
+        assert bad.status_code == 422
+
+        # Create a real order for Alice.
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("t1", "add_to_cart", {"dish_id": "D0001", "quantity": 1})]),
+            LLMResponse(tool_calls=[LLMToolCall("t2", "preview_order", {})]),
+            LLMResponse(text="Preview ready."),
+        )
+        r_prev = http.post(f"{base_url}/api/chat", json={"message": "Add D0001 and preview"}, headers=alice_h)
+        ev_prev = _parse_sse(r_prev.text)
+        conv_id = next(d["conversation_id"] for n, d in ev_prev if n == "conversation")
+        cid = next(d["confirmation_id"] for n, d in ev_prev if n == "order_preview")
+
+        r_place = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": "Yes, place the order", "confirmation_id": cid},
+            headers=alice_h,
+        )
+        order_id = next(
+            d["data"]["order_id"]
+            for n, d in _parse_sse(r_place.text)
+            if n == "tool_result" and d["tool_name"] == "place_order"
+        )
+
+        # Provider queue is empty: Refresh Status must NOT call the LLM.
+        # 1) Unchanged status before next threshold (PLACED).
+        r_ref1 = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": f"Track my order {order_id}", "track_order_id": order_id},
+            headers=alice_h,
+        )
+        ev_ref1 = _parse_sse(r_ref1.text)
+        ref1 = next(d for n, d in ev_ref1 if n == "tool_result" and d["tool_name"] == "track_order")
+        assert ref1["is_error"] is False
+        assert ref1["data"]["status"] == "PLACED"
+
+        # 2) User isolation: Bob cannot track Alice's order via track_order_id fast-path.
+        r_bob = http.post(
+            f"{base_url}/api/chat",
+            json={"message": f"Track my order {order_id}", "track_order_id": order_id},
+            headers=bob_h,
+        )
+        ev_bob = _parse_sse(r_bob.text)
+        bob_ref = next(d for n, d in ev_bob if n == "tool_result" and d["tool_name"] == "track_order")
+        assert bob_ref["is_error"] is True
+        assert bob_ref["data"]["error_code"] == "ORDER_NOT_FOUND"
+
+        # 3) Progression after threshold (simulate elapsed >= accept_delay_sec).
+        with session_scope(factory) as db:
+            ord_row = db.scalar(select(Order).where(Order.id == order_id))
+            ord_row.placed_at = utcnow() - timedelta(seconds=25)
+
+        r_ref2 = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": f"Track my order {order_id}", "track_order_id": order_id},
+            headers=alice_h,
+        )
+        ref2 = next(
+            d for n, d in _parse_sse(r_ref2.text) if n == "tool_result" and d["tool_name"] == "track_order"
+        )
+        assert ref2["is_error"] is False
+        assert ref2["data"]["status"] == "ACCEPTED"
+
+        # 4) Terminal CANCELLED order stays CANCELLED even past deliver_sec.
+        cancel_res = http.post(f"{base_url}/api/orders/{order_id}/cancel", json={}, headers=alice_h)
+        assert cancel_res.status_code == 200
+        with session_scope(factory) as db:
+            ord_row = db.scalar(select(Order).where(Order.id == order_id))
+            ord_row.placed_at = utcnow() - timedelta(seconds=600)
+
+        r_ref3 = http.post(
+            f"{base_url}/api/chat",
+            json={"conversation_id": conv_id, "message": f"Track my order {order_id}", "track_order_id": order_id},
+            headers=alice_h,
+        )
+        ref3 = next(
+            d for n, d in _parse_sse(r_ref3.text) if n == "tool_result" and d["tool_name"] == "track_order"
+        )
+        assert ref3["is_error"] is False
+        assert ref3["data"]["status"] == "CANCELLED"

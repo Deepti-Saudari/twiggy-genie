@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class ChatRequest(BaseModel):
@@ -16,6 +16,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     conversation_id: str | None = Field(default=None, max_length=64)
     confirmation_id: str | None = Field(default=None, max_length=128)
+    track_order_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("message")
     @classmethod
@@ -25,13 +26,21 @@ class ChatRequest(BaseModel):
             raise ValueError("message must not be blank.")
         return cleaned
 
-    @field_validator("confirmation_id")
+    @field_validator("confirmation_id", "track_order_id")
     @classmethod
-    def normalize_confirmation_id(cls, value: str | None) -> str | None:
+    def normalize_optional_id(cls, value: str | None) -> str | None:
         if value is None:
             return None
         cleaned = value.strip()
         return cleaned or None
+
+    @model_validator(mode="after")
+    def validate_exclusive_fast_path(self) -> "ChatRequest":
+        if self.confirmation_id and self.track_order_id:
+            raise ValueError(
+                "confirmation_id and track_order_id cannot be supplied together."
+            )
+        return self
 
 
 class MessageResponse(BaseModel):

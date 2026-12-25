@@ -389,3 +389,108 @@ test("applySSEEvent syncs trackedOrder from rejected cancel_order and ignores st
   ]);
   assert.equal(recovered?.status, "OUT_FOR_DELIVERY");
 });
+
+test("applySSEEvent tracks lastCheckedAt and unchanged vs updated status on refresh", () => {
+  const baseOrder = {
+    order_id: "ORD-REF-1",
+    restaurant_id: "R001",
+    restaurant_name: "Chaat Hub 1",
+    items: [],
+    item_count: 1,
+    subtotal: 286,
+    delivery_fee: 0,
+    tax: 0,
+    total: 286,
+    currency: "INR",
+    distance_km: 2,
+    eta_minutes: 20,
+    delivery_address: "Hyderabad",
+    placed_at: "2026-12-23T10:00:00Z",
+    accepted_at: null,
+    preparing_at: null,
+    out_for_delivery_at: null,
+    delivered_at: null,
+    cancelled_at: null,
+    cancel_reason: null,
+    updated_at: "2026-12-23T10:00:00Z",
+    timeline: [
+      { stage: "PLACED", completed: true, timestamp: "2026-12-23T10:00:00Z" },
+      { stage: "ACCEPTED", completed: false, timestamp: null },
+      { stage: "PREPARING", completed: false, timestamp: null },
+      { stage: "OUT_FOR_DELIVERY", completed: false, timestamp: null },
+      { stage: "DELIVERED", completed: false, timestamp: null },
+    ],
+  };
+
+  const placedOrder = { ...baseOrder, status: "PLACED" };
+  const acceptedOrder = {
+    ...baseOrder,
+    status: "ACCEPTED",
+    accepted_at: "2026-12-23T10:00:25Z",
+    updated_at: "2026-12-23T10:00:25Z",
+    timeline: [
+      { stage: "PLACED", completed: true, timestamp: "2026-12-23T10:00:00Z" },
+      { stage: "ACCEPTED", completed: true, timestamp: "2026-12-23T10:00:25Z" },
+      { stage: "PREPARING", completed: false, timestamp: null },
+      { stage: "OUT_FOR_DELIVERY", completed: false, timestamp: null },
+      { stage: "DELIVERED", completed: false, timestamp: null },
+    ],
+  };
+
+  // Same status -> orderStatusUnchanged = true + orderLastCheckedAt populated.
+  let state = createInitialTurnState("tmp-r1", "conv-1", null, null, placedOrder);
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "track_order",
+      ok: true,
+      is_error: false,
+      summary: "PLACED",
+      data: placedOrder,
+    },
+  });
+  assert.equal(state.orderStatusUnchanged, true);
+  assert.ok(state.orderLastCheckedAt);
+
+  // Progressed status -> orderStatusUnchanged = false.
+  state = createInitialTurnState("tmp-r2", "conv-1", null, null, state.trackedOrder, state.orderLastCheckedAt);
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "track_order",
+      ok: true,
+      is_error: false,
+      summary: "ACCEPTED",
+      data: acceptedOrder,
+    },
+  });
+  assert.equal(state.trackedOrder?.status, "ACCEPTED");
+  assert.equal(state.orderStatusUnchanged, false);
+
+  // Stale PLACED snapshot cannot overwrite ACCEPTED; statusUnchanged stays true for current state.
+  state = createInitialTurnState("tmp-r3", "conv-1", null, null, state.trackedOrder, state.orderLastCheckedAt);
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: {
+      step: 1,
+      tool_name: "track_order",
+      ok: true,
+      is_error: false,
+      summary: "STALE",
+      data: placedOrder,
+    },
+  });
+  assert.equal(state.trackedOrder?.status, "ACCEPTED");
+  assert.equal(state.orderStatusUnchanged, true);
+
+  // Terminal DELIVERED order stays DELIVERED.
+  const deliveredOrder = { ...acceptedOrder, status: "DELIVERED", delivered_at: "2026-12-23T10:06:00Z", updated_at: "2026-12-23T10:06:00Z" };
+  state = createInitialTurnState("tmp-r4", "conv-1", null, null, deliveredOrder);
+  state = applySSEEvent(state, {
+    event: "tool_result",
+    data: { step: 1, tool_name: "track_order", ok: true, is_error: false, summary: "stale", data: acceptedOrder },
+  });
+  assert.equal(state.trackedOrder?.status, "DELIVERED");
+});

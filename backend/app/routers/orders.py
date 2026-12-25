@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
@@ -87,10 +87,12 @@ def list_user_orders(
 @router.get("/{order_id}", response_model=OrderResponse)
 def retrieve_order(
     order_id: str,
+    response: Response,
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> OrderResponse:
     """Retrieve and deterministically advance one caller-owned order."""
+    response.headers["Cache-Control"] = "no-store"
     try:
         return get_order(session, current_user, order_id, settings=get_settings())
     except OrderServiceError as exc:
