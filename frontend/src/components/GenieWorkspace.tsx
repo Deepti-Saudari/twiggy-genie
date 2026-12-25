@@ -295,7 +295,7 @@ export function GenieWorkspace({
           >
             ☰
           </button>
-          <div className="brand-mark" style={{ fontSize: "1.08rem" }}>
+          <div className="brand-mark topbar-brand">
             <span className="brand-dot" style={{ width: 28, height: 28, fontSize: "0.95rem" }}>
               T
             </span>
@@ -304,11 +304,11 @@ export function GenieWorkspace({
         </div>
 
         <div className="topbar-right">
-          <span className="badge badge-veg" title="Saved diet">
+          <span className="badge badge-veg topbar-badge" title="Saved diet">
             {formatDietLabel(user.diet)}
           </span>
           {user.allergens.length > 0 && (
-            <span className="badge badge-error" title="Restricted allergens">
+            <span className="badge badge-error topbar-badge" title="Restricted allergens">
               No {user.allergens.join(", ")}
             </span>
           )}
@@ -317,8 +317,8 @@ export function GenieWorkspace({
             className="profile-pill"
             onClick={() => setProfileOpen(true)}
           >
-            <span>{user.name}</span>
-            <span style={{ color: "var(--ink-muted)", fontWeight: 400 }}>
+            <span className="profile-name">{user.name}</span>
+            <span className="profile-meta">
               {user.city}
               {user.budget !== null ? ` · ${formatINR(user.budget)}` : ""}
             </span>

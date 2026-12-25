@@ -371,6 +371,8 @@ button:disabled {
 
 .topbar {
   height: 60px;
+  width: 100%;
+  max-width: 100%;
   flex-shrink: 0;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
@@ -379,6 +381,7 @@ button:disabled {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  overflow: hidden;
 }
 
 .topbar-left,
@@ -386,18 +389,55 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+}
+
+.topbar-left {
+  flex-shrink: 0;
+}
+
+.topbar-right {
+  flex-shrink: 1;
+  justify-content: flex-end;
+}
+
+.topbar-brand {
+  font-size: 1.08rem;
+  white-space: nowrap;
+}
+
+.topbar-badge {
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .profile-pill {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  max-width: 100%;
+  min-width: 0;
   border: 1px solid var(--border);
   background: var(--surface-muted);
   border-radius: 999px;
   padding: 5px 12px;
   font-size: 0.83rem;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.profile-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.profile-meta {
+  color: var(--ink-muted);
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .mobile-tabs {
@@ -911,5 +951,46 @@ button:disabled {
   }
   .msg-row.assistant {
     width: 96%;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    height: 56px;
+    padding: 0 10px;
+    gap: 8px;
+  }
+  .topbar-left {
+    gap: 6px;
+  }
+  .topbar-right {
+    gap: 6px;
+  }
+  .topbar-brand {
+    font-size: 0.96rem;
+    gap: 7px;
+  }
+  .topbar-badge,
+  .profile-meta {
+    display: none;
+  }
+  .profile-pill {
+    padding: 5px 10px;
+    font-size: 0.8rem;
+  }
+}
+
+@media (max-width: 360px) {
+  .topbar {
+    padding: 0 8px;
+    gap: 6px;
+  }
+  .topbar-brand {
+    font-size: 0.9rem;
+    gap: 6px;
+  }
+  .profile-pill {
+    padding: 4px 8px;
+    font-size: 0.78rem;
   }
 }

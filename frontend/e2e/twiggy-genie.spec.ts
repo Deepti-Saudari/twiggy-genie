@@ -125,4 +125,72 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     );
     expect(tokenPresentAfterLogout).toBe(false);
   });
+
+  test("responsive topbar has no horizontal overflow across mobile, tablet, and desktop viewports", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.fill("#auth-name", "sweety");
+    await page.selectOption("#auth-city", "Hyderabad");
+    await page.selectOption("#auth-diet", "nonveg");
+    await page.fill("#auth-budget", "1000");
+    await page.getByRole("button", { name: "Dairy" }).click();
+    await page.getByRole("button", { name: "Start Ordering with Demo Profile" }).click();
+    await expect(page.locator(".profile-pill")).toBeVisible();
+
+    const widths = [320, 360, 390, 430, 768, 1280];
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: width < 768 ? 844 : 800 });
+      const metrics = await page.evaluate(() => {
+        const topbar = document.querySelector("header.topbar");
+        const pill = document.querySelector(".profile-pill");
+        const brand = document.querySelector(".topbar-brand");
+        const tRect = topbar?.getBoundingClientRect();
+        const pRect = pill?.getBoundingClientRect();
+        const bRect = brand?.getBoundingClientRect();
+        return {
+          innerWidth: window.innerWidth,
+          docScrollWidth: document.documentElement.scrollWidth,
+          topbarWidth: tRect?.width ?? 0,
+          topbarScrollWidth: topbar?.scrollWidth ?? 0,
+          topbarClientWidth: topbar?.clientWidth ?? 0,
+          pillRight: pRect?.right ?? 0,
+          pillLeft: pRect?.left ?? 0,
+          brandRight: bRect?.right ?? 0,
+        };
+      });
+
+      expect(metrics.docScrollWidth, `doc overflow at ${width}px`).toBeLessThanOrEqual(
+        metrics.innerWidth,
+      );
+      expect(metrics.topbarWidth, `topbar width at ${width}px`).toBeLessThanOrEqual(
+        metrics.innerWidth,
+      );
+      expect(
+        metrics.topbarScrollWidth,
+        `topbar scrollWidth at ${width}px`,
+      ).toBeLessThanOrEqual(metrics.topbarClientWidth + 1);
+      expect(metrics.pillRight, `profile pill right at ${width}px`).toBeLessThanOrEqual(
+        metrics.innerWidth,
+      );
+      expect(metrics.pillLeft, `brand/pill collision at ${width}px`).toBeGreaterThanOrEqual(
+        metrics.brandRight,
+      );
+    }
+
+    // Confirm mobile tabs switch cleanly at 390px and profile control remains clickable.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole("button", { name: /Cart \(0\) & Tracking/i }).click();
+    await expect(page.getByLabel("Order tracking")).toBeVisible();
+    await page.getByRole("button", { name: /^Chat$/i }).click();
+    await expect(page.getByLabel("Message Genie")).toBeVisible();
+    await page.locator(".profile-pill").click();
+    await expect(page.getByRole("dialog", { name: "User profile" })).toBeVisible();
+    await page.getByRole("button", { name: "Close" }).click();
+
+    // Confirm desktop shows full diet badge + city/budget metadata unchanged.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(page.locator(".profile-meta")).toBeVisible();
+    await expect(page.locator(".topbar-badge").first()).toBeVisible();
+  });
 });
