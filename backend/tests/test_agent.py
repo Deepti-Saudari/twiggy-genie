@@ -979,3 +979,54 @@ def test_hinglish_confirmation_places_and_negation_blocks(live_agent_env):
         provider.push(LLMResponse(text="What would you like today?"))
         _chat(http, base_url, {"Authorization": f"Bearer {other['token']}"}, "suggest something")
         assert "preferences_from_this_users_past_orders" not in provider.seen_system_prompts[-1]
+
+
+@pytest.mark.asyncio
+async def test_gemini_transient_server_errors_are_retried_but_rate_limits_are_not(monkeypatch):
+    """Live eval found sporadic Gemini 5xx failures (3/45 turns) that succeeded on re-run.
+
+    Transient provider errors are retried with backoff; rate limits and request
+    errors are surfaced immediately (retrying them cannot help and wastes quota).
+    """
+    from backend.app.agent import providers as providers_module
+
+    monkeypatch.setattr(providers_module, "TRANSIENT_RETRY_DELAYS_SECONDS", (0.0, 0.0))
+    ok_response = SimpleNamespace(
+        candidates=[
+            SimpleNamespace(content=SimpleNamespace(parts=[SimpleNamespace(text="Here you go", function_call=None)]))
+        ],
+        usage_metadata=SimpleNamespace(prompt_token_count=11, candidates_token_count=3, thoughts_token_count=None),
+    )
+    flaky = AsyncMock(
+        side_effect=[
+            RuntimeError("503 UNAVAILABLE: The model is overloaded."),
+            RuntimeError("500 INTERNAL: An internal error has occurred."),
+            ok_response,
+        ]
+    )
+    gem = GeminiProvider(api_key="dummy-key-not-used", model="gemini-test")
+    gem._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=flaky)))
+    result = await gem.generate(
+        system_prompt="sys", messages=[LLMMessage(role="user", content="hi")], tools=[]
+    )
+    assert result.text == "Here you go"
+    assert (result.input_tokens, result.output_tokens) == (11, 3)
+    assert flaky.await_count == 3
+
+    for err, code in (
+        (RuntimeError("429 RESOURCE_EXHAUSTED quota"), "PROVIDER_RATE_LIMIT"),
+        (RuntimeError("400 INVALID_ARGUMENT bad request"), "PROVIDER_ERROR"),
+    ):
+        once = AsyncMock(side_effect=err)
+        gem._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=once)))
+        with pytest.raises(LLMProviderError) as exc_info:
+            await gem.generate(system_prompt="sys", messages=[LLMMessage(role="user", content="hi")], tools=[])
+        assert exc_info.value.error_code == code
+        assert once.await_count == 1
+
+    always_down = AsyncMock(side_effect=RuntimeError("503 UNAVAILABLE"))
+    gem._client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=always_down)))
+    with pytest.raises(LLMProviderError) as exc_info:
+        await gem.generate(system_prompt="sys", messages=[LLMMessage(role="user", content="hi")], tools=[])
+    assert exc_info.value.error_code == "PROVIDER_ERROR"
+    assert always_down.await_count == 3

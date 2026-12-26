@@ -184,6 +184,58 @@ def _classify_provider_exception(
     )
 
 
+_TRANSIENT_MARKERS = (
+    " 500",
+    " 502",
+    " 503",
+    " 504",
+    "internal",
+    "unavailable",
+    "overloaded",
+    "server error",
+    "try again later",
+)
+TRANSIENT_RETRY_DELAYS_SECONDS: tuple[float, ...] = (0.8, 2.0)
+
+
+def _is_transient_provider_exception(exc: Exception) -> bool:
+    """True for provider-side 5xx/unavailable failures that are safe to retry.
+
+    Rate limits, timeouts, auth and request (4xx) errors are *not* retried: retrying
+    them wastes quota or latency and cannot succeed. A model call has no side
+    effects (tools run only after a successful response), so a retry cannot
+    duplicate cart or order mutations.
+    """
+    if isinstance(exc, (LLMProviderError, TimeoutError, asyncio.TimeoutError)):
+        return False
+    text = f" {type(exc).__name__} {exc}".lower()
+    if any(marker in text for marker in ("429", "rate limit", "quota", "resource_exhausted", "401", "403")):
+        return False
+    return any(marker in text for marker in _TRANSIENT_MARKERS)
+
+
+async def _call_with_transient_retry(make_call, provider_name: str, *, model: str | None):
+    """Run ``make_call()`` (a coroutine factory), retrying transient provider errors."""
+    delays = TRANSIENT_RETRY_DELAYS_SECONDS
+    for attempt in range(len(delays) + 1):
+        try:
+            return await make_call()
+        except Exception as exc:  # noqa: BLE001 - classified below
+            if attempt < len(delays) and _is_transient_provider_exception(exc):
+                logger.warning(
+                    "%s transient error (attempt %d/%d, model=%s): %s; retrying",
+                    provider_name,
+                    attempt + 1,
+                    len(delays) + 1,
+                    model,
+                    type(exc).__name__,
+                )
+                await asyncio.sleep(delays[attempt])
+                continue
+            raise _classify_provider_exception(exc, provider_name, model=model) from exc
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class LLMProvider(ABC):
     """Abstract interface implemented by all supported LLM providers."""
 
@@ -309,17 +361,18 @@ class GeminiProvider(LLMProvider):
             temperature=0.2,
         )
 
-        try:
-            response = await asyncio.wait_for(
+        response = await _call_with_transient_retry(
+            lambda: asyncio.wait_for(
                 self._client.aio.models.generate_content(
                     model=self._model,
                     contents=contents,
                     config=config,
                 ),
                 timeout=self._timeout_seconds,
-            )
-        except Exception as exc:
-            raise _classify_provider_exception(exc, "Gemini", model=self._model) from exc
+            ),
+            "Gemini",
+            model=self._model,
+        )
 
         if response is None:
             raise LLMProviderError(
@@ -465,13 +518,14 @@ class GroqProvider(LLMProvider):
             kwargs["tools"] = groq_tools
             kwargs["tool_choice"] = "auto"
 
-        try:
-            response = await asyncio.wait_for(
+        response = await _call_with_transient_retry(
+            lambda: asyncio.wait_for(
                 self._client.chat.completions.create(**kwargs),
                 timeout=self._timeout_seconds,
-            )
-        except Exception as exc:
-            raise _classify_provider_exception(exc, "Groq", model=self._model) from exc
+            ),
+            "Groq",
+            model=self._model,
+        )
 
         choices = getattr(response, "choices", None) or []
         if not choices or getattr(choices[0], "message", None) is None:
