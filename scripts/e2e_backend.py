@@ -170,6 +170,21 @@ def main() -> int:
                         text="Added Idli Sambar (D0005) to your cart. Ready to preview your order?"
                     )
 
+                if "acknowledge" in latest and "budget" in latest:
+                    if stage == 0:
+                        return LLMResponse(
+                            tool_calls=[
+                                LLMToolCall(
+                                    "e2e_preview_ack",
+                                    "preview_order",
+                                    {"acknowledge_budget_overage": True},
+                                )
+                            ]
+                        )
+                    return LLMResponse(
+                        text="Budget overage acknowledged. Your updated preview is ready to confirm."
+                    )
+
                 if "preview" in latest:
                     if stage == 0:
                         return LLMResponse(

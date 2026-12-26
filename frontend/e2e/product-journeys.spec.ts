@@ -210,3 +210,65 @@ test("authenticated workspace and auth screen fit 8 viewports without overflow",
   const box = await page.getByLabel("Live cart").getByRole("button", { name: "Increase Idli Sambar" }).boundingBox();
   expect((box?.height ?? 0) >= 32 && (box?.width ?? 0) >= 32).toBe(true);
 });
+
+test("budget overage and high-value orders need their own explicit steps", async ({ page }) => {
+  watchErrors(page);
+  await page.goto("/");
+  await page.fill("#auth-name", "Budget Tester");
+  await page.selectOption("#auth-city", "Bengaluru");
+  await page.fill("#auth-budget", "200");
+  await page.getByRole("button", { name: "Start ordering as guest" }).click();
+  await addIdli(page); // ₹286 > ₹200 budget
+  await sendChat(page, "Preview my order");
+  const preview = page.getByRole("region", { name: "Order preview and confirmation" });
+  await expect(preview.getByRole("button", { name: /Acknowledge Budget Overage/i })).toBeVisible();
+  await expect(preview.getByRole("button", { name: "Confirm & Place Order" })).toHaveCount(0);
+  await preview.getByRole("button", { name: /Acknowledge Budget Overage/i }).click();
+  await expect(preview.getByRole("button", { name: "Confirm & Place Order" })).toBeVisible();
+
+  // Grow the basket above ₹2,000 with the cart stepper: the stale preview disappears.
+  const cart = page.getByLabel("Live cart");
+  for (let i = 0; i < 7; i += 1) {
+    await cart.getByRole("button", { name: "Increase Idli Sambar" }).click();
+    await expect(cart.getByText(new RegExp(`${i + 2} × Idli Sambar`))).toBeVisible();
+  }
+  await expect(preview).toHaveCount(0);
+  await sendChat(page, "I acknowledge exceeding my budget. Please preview my order again.");
+  await expect(preview.getByText(/₹2,288/).first()).toBeVisible();
+  const confirm = preview.getByRole("button", { name: "Confirm & Place Order" });
+  await expect(confirm).toBeDisabled(); // high-value checkbox not ticked yet
+  await preview.getByRole("checkbox").check();
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+  await expect(page.getByText(/has been placed for ₹2288/i)).toBeVisible();
+});
+
+test("change-order, stop, dismiss and conversation history controls work", async ({ page }) => {
+  watchErrors(page);
+  await startGuest(page, "Controls Tester");
+  await addIdli(page);
+  await sendChat(page, "Preview my order");
+  const preview = page.getByRole("region", { name: "Order preview and confirmation" });
+  await preview.getByRole("button", { name: "Change Order" }).click();
+  await expect(page.getByLabel("Message Genie")).toHaveValue("Please change my cart: ");
+  await expect(page.getByLabel("Message Genie")).toBeFocused();
+
+  // Stop: hold the next chat response open, then abort it from the UI.
+  await page.route("**/api/chat", async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 4000));
+    await route.continue().catch(() => undefined);
+  });
+  await page.getByLabel("Message Genie").fill("Find vegetarian restaurants");
+  await page.getByRole("button", { name: "Send" }).click();
+  await page.getByRole("button", { name: "Stop" }).click();
+  await expect(page.getByText("Response stopped.")).toBeVisible();
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(page.getByText("Response stopped.")).toHaveCount(0);
+  await page.unroute("**/api/chat");
+
+  // Conversation history: start a new chat, then reopen the earlier one.
+  await page.getByRole("button", { name: "+ New chat" }).click();
+  await expect(page.locator(".msg-row")).toHaveCount(0);
+  await page.locator(".conv-item").first().click();
+  await expect(page.getByText(/Added Idli Sambar \(D0005\) to your cart/i).first()).toBeVisible();
+});
