@@ -160,7 +160,7 @@ def issue_eval_token(
     try:
         user, raw_token, token_row = create_eval_user_and_token(
             session,
-            payload.profile,
+            payload.resolve_profile(),
             ttl_seconds=settings.eval_token_ttl_seconds,
         )
     except UnknownAllergenError as exc:

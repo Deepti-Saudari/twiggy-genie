@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     strict_budget_enforcement: bool = False
     clock_tz: str = "Asia/Kolkata"
 
+    # --- Lightweight Per-IP Rate Limiting (generous defaults avoid evaluator 429s) ---
+    rate_limit_enabled: bool = True
+    eval_token_rate_limit_per_min: int = 120
+    auth_rate_limit_per_min: int = 60
+    chat_rate_limit_per_min: int = 120
+
     # --- Delivery ETA Assumptions (configurable) ---
     avg_speed_kmh: float = 25.0
     handoff_buffer_minutes: int = 5
@@ -133,6 +139,9 @@ class Settings(BaseSettings):
         "prep_start_sec",
         "dispatch_sec",
         "deliver_sec",
+        "eval_token_rate_limit_per_min",
+        "auth_rate_limit_per_min",
+        "chat_rate_limit_per_min",
     )
     @classmethod
     def validate_non_negative_ints(cls, value: int) -> int:

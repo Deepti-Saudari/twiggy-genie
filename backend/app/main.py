@@ -10,6 +10,7 @@ from starlette.routing import Route
 
 from backend.app.config import get_settings
 from backend.app.db import init_db
+from backend.app.middleware import SecurityHeadersMiddleware, SimpleRateLimitMiddleware
 from backend.app.routers.auth import router as auth_router
 from backend.app.routers.cart import router as cart_router
 from backend.app.routers.catalog import router as catalog_router
@@ -56,6 +57,16 @@ def create_app(*, enable_mcp: bool = True) -> FastAPI:
         version="0.1.0",
         lifespan=_lifespan,
     )
+    # Starlette executes middleware in reverse add order (last added = outermost).
+    # Keep CORSMiddleware outermost so 429/error responses still carry CORS headers.
+    application.add_middleware(
+        SimpleRateLimitMiddleware,
+        eval_token_per_min=settings.eval_token_rate_limit_per_min,
+        auth_per_min=settings.auth_rate_limit_per_min,
+        chat_per_min=settings.chat_rate_limit_per_min,
+        enabled=settings.rate_limit_enabled,
+    )
+    application.add_middleware(SecurityHeadersMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,

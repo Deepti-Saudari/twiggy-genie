@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 # Canonical DB values match User.diet CHECK constraint ('veg','egg','nonveg','jain').
 # 'eggetarian' is accepted as an API input alias and normalized to 'egg'.
@@ -231,11 +231,71 @@ class EvalProfileInput(BaseModel):
 
 
 class EvalTokenRequest(BaseModel):
-    """Request body for ``POST /api/eval/token``."""
+    """Request body for ``POST /api/eval/token``.
+
+    Accepts BOTH the official flat contract:
+        ``{"diet": "veg" | "jain" | "eggetarian" | "nonveg", "allergens": [], "city": "...", "budget": 500}``
+    and the wrapped form used by earlier callers:
+        ``{"profile": {"diet": "...", "allergens": [], "city": "...", "budget": 500}}``
+
+    Rejects mixed payloads (both ``profile`` and flat fields) and unknown keys.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    profile: EvalProfileInput
+    profile: EvalProfileInput | None = None
+    diet: str | None = None
+    allergens: list[str] | None = None
+    city: str | None = None
+    budget: int | None = None
+    name: str | None = None
+    default_address: str | None = None
+    delivery_lat: float | None = None
+    delivery_lng: float | None = None
+
+    @model_validator(mode="after")
+    def validate_single_shape(self) -> "EvalTokenRequest":
+        flat_fields = (
+            self.diet,
+            self.allergens,
+            self.city,
+            self.budget,
+            self.name,
+            self.default_address,
+            self.delivery_lat,
+            self.delivery_lng,
+        )
+        has_flat = any(value is not None for value in flat_fields)
+        if self.profile is not None and has_flat:
+            raise ValueError(
+                "Provide either flat profile fields or nested 'profile', not both."
+            )
+        if self.profile is None:
+            # Validate flat contract strictly through EvalProfileInput.
+            flat_payload: dict[str, object] = {}
+            if self.diet is not None:
+                flat_payload["diet"] = self.diet
+            if self.allergens is not None:
+                flat_payload["allergens"] = self.allergens
+            if self.city is not None:
+                flat_payload["city"] = self.city
+            if self.budget is not None:
+                flat_payload["budget"] = self.budget
+            if self.name is not None:
+                flat_payload["name"] = self.name
+            if self.default_address is not None:
+                flat_payload["default_address"] = self.default_address
+            if self.delivery_lat is not None:
+                flat_payload["delivery_lat"] = self.delivery_lat
+            if self.delivery_lng is not None:
+                flat_payload["delivery_lng"] = self.delivery_lng
+            self.profile = EvalProfileInput.model_validate(flat_payload)
+        return self
+
+    def resolve_profile(self) -> EvalProfileInput:
+        """Return the validated ``EvalProfileInput`` regardless of request shape."""
+        assert self.profile is not None
+        return self.profile
 
 
 class EvalTokenResponse(BaseModel):
