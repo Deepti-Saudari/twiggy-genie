@@ -52,6 +52,11 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = 30.0
     agent_max_steps: int = 8
     agent_max_history_messages: int = 20
+    # Per-turn grounding context (live cart, recently shown dishes, past-order
+    # preferences, local meal period). Weather uses Open-Meteo (no key) and is
+    # opt-in because it makes an outbound request.
+    agent_context_enabled: bool = True
+    weather_enabled: bool = False
     gemini_api_key: SecretStr | None = None
     openai_api_key: SecretStr | None = None
     groq_api_key: SecretStr | None = None
@@ -70,6 +75,8 @@ class Settings(BaseSettings):
     eval_token_rate_limit_per_min: int = 120
     auth_rate_limit_per_min: int = 60
     chat_rate_limit_per_min: int = 120
+    # /mcp also carries the agent's own tool traffic, so keep this generous.
+    mcp_rate_limit_per_min: int = 1200
 
     # --- Delivery ETA Assumptions (configurable) ---
     avg_speed_kmh: float = 25.0
@@ -142,6 +149,7 @@ class Settings(BaseSettings):
         "eval_token_rate_limit_per_min",
         "auth_rate_limit_per_min",
         "chat_rate_limit_per_min",
+        "mcp_rate_limit_per_min",
     )
     @classmethod
     def validate_non_negative_ints(cls, value: int) -> int:

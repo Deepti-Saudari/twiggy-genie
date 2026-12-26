@@ -79,6 +79,7 @@ class ScriptedLLMProvider(LLMProvider):
         self._script = list(script)
         self.seen_tools: list[str] = []
         self.seen_messages: list[list[LLMMessage]] = []
+        self.seen_system_prompts: list[str] = []
 
     def push(self, *items: LLMResponse | Exception) -> None:
         self._script.extend(items)
@@ -92,6 +93,7 @@ class ScriptedLLMProvider(LLMProvider):
     ) -> LLMResponse:
         self.seen_tools = [t.name for t in tools]
         self.seen_messages.append(list(messages))
+        self.seen_system_prompts.append(system_prompt)
         if not self._script:
             return LLMResponse(text="Done.")
         item = self._script.pop(0)
@@ -884,3 +886,96 @@ def test_track_order_id_fast_path_auth_progression_and_terminal_state(live_agent
         )
         assert ref3["is_error"] is False
         assert ref3["data"]["status"] == "CANCELLED"
+
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn grounding, idempotent quantity edits, Hinglish, preference memory
+# ---------------------------------------------------------------------------
+
+
+def _chat(http, base_url, headers, message, conversation_id=None):
+    body = {"message": message}
+    if conversation_id:
+        body["conversation_id"] = conversation_id
+    res = http.post(f"{base_url}/api/chat", json=body, headers=headers)
+    assert res.status_code == 200, res.text
+    events = _parse_sse(res.text)
+    conv = next(d["conversation_id"] for n, d in events if n == "conversation")
+    return events, conv
+
+
+def test_make_it_two_multiturn_uses_cart_context_and_set_mode(live_agent_env):
+    base_url, factory, provider = live_agent_env
+    user = _create_eval_token(base_url, diet="veg", allergens=[])
+    h = {"Authorization": f"Bearer {user['token']}"}
+    with httpx.Client(timeout=20.0) as http:
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("a1", "add_to_cart", {"dish_id": "D0005", "quantity": 1})]),
+            LLMResponse(text="Added 1 Idli Sambar."),
+        )
+        _, conv = _chat(http, base_url, h, "Add one Idli Sambar from R001")
+
+        prompts_before = len(provider.seen_system_prompts)
+        # A retrying model issues the same 'set' twice: the cart must still be exactly 2.
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("b1", "add_to_cart", {"dish_id": "D0005", "quantity": 2, "mode": "set"})]),
+            LLMResponse(tool_calls=[LLMToolCall("b2", "add_to_cart", {"dish_id": "D0005", "quantity": 2, "mode": "set"})]),
+            LLMResponse(text="Done, 2 Idli Sambar in your cart."),
+        )
+        _chat(http, base_url, h, "Make it two.", conv)
+        turn2_prompt = provider.seen_system_prompts[prompts_before]
+        # Live cart (via /mcp view_cart) and earlier IDs are injected as delimited state.
+        assert "CONVERSATION STATE" in turn2_prompt
+        assert '"current_cart"' in turn2_prompt and '"D0005"' in turn2_prompt
+        assert '"quantity": 1' in turn2_prompt
+        assert "<untrusted_catalog_data source=\"server_state\">" in turn2_prompt
+        assert "mode='set'" in turn2_prompt
+
+        cart = http.get(f"{base_url}/api/cart", headers=h).json()
+        assert [(i["dish_id"], i["quantity"]) for i in cart["items"]] == [("D0005", 2)]
+
+
+def test_hinglish_confirmation_places_and_negation_blocks(live_agent_env):
+    base_url, factory, provider = live_agent_env
+    user = _create_eval_token(base_url, diet="veg", allergens=[])
+    h = {"Authorization": f"Bearer {user['token']}"}
+    with httpx.Client(timeout=20.0) as http:
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("h1", "add_to_cart", {"dish_id": "D0005", "quantity": 1})]),
+            LLMResponse(tool_calls=[LLMToolCall("h2", "preview_order", {})]),
+            LLMResponse(text="Preview ready. Order kar doon?"),
+        )
+        ev1, conv = _chat(http, base_url, h, "ek idli sambar R001 se")
+        cid = next(d["confirmation_id"] for n, d in ev1 if n == "order_preview")
+
+        # Hinglish refusal must be blocked by the deterministic guard.
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("h3", "place_order", {"confirmation_id": cid})]),
+            LLMResponse(text="Theek hai, order nahi kiya."),
+        )
+        ev2, _ = _chat(http, base_url, h, "nahi, abhi mat karo", conv)
+        blocked = [d for n, d in ev2 if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert blocked and blocked[0]["data"]["error_code"] == "CONFIRMATION_DENIED"
+        with session_scope(factory) as s:
+            assert s.scalar(select(Order).where(Order.user_id == user["user"]["id"])) is None
+
+        # Hinglish affirmation goes through.
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("h4", "place_order", {"confirmation_id": cid})]),
+            LLMResponse(text="Order ho gaya!"),
+        )
+        ev3, _ = _chat(http, base_url, h, "haan, order kar do", conv)
+        placed = [d for n, d in ev3 if n == "tool_result" and d["tool_name"] == "place_order"]
+        assert placed and placed[0]["is_error"] is False, placed
+
+        # G2: the next conversation remembers this user's past order; another user's does not.
+        provider.push(LLMResponse(text="What would you like today?"))
+        _chat(http, base_url, h, "suggest something")
+        assert "preferences_from_this_users_past_orders" in provider.seen_system_prompts[-1]
+        assert "Idli Sambar" in provider.seen_system_prompts[-1]
+
+        other = _create_eval_token(base_url, diet="veg", allergens=[])
+        provider.push(LLMResponse(text="What would you like today?"))
+        _chat(http, base_url, {"Authorization": f"Bearer {other['token']}"}, "suggest something")
+        assert "preferences_from_this_users_past_orders" not in provider.seen_system_prompts[-1]

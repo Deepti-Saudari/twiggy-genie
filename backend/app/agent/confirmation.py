@@ -22,22 +22,33 @@ _AFFIRMATIVE_RE = re.compile(
     r"|place\s+(?:the\s+)?order(?:\s+please)?"
     r"|go\s+ahead(?:\s+and\s+place(?:\s+the\s+order)?)?"
     r"|proceed(?:\s+with\s+the\s+order)?"
+    r"|sure(?:\b|,|\.|!)"
+    r"|ok(?:ay)?[,!.]?\s+(?:place|order|confirm|go\s+ahead|proceed)"
+    # Hinglish / Hindi (Roman script) affirmatives.
+    r"|(?:haan|haa|han|ha|haanji|haan\s+ji|ji\s+haan|ji)(?:\b|,|\.|!)"
+    r"|(?:theek|thik|tik)\s+hai"
+    r"|bilkul"
+    r"|(?:order|place|confirm)\s+kar\s*(?:do|dijiye|de|dena)"
+    r"|kar\s*(?:do|dijiye|de)"
+    r"|chalega"
     r")\b",
     re.IGNORECASE,
 )
 
 _NEGATIVE_OR_CHANGE_RE = re.compile(
-    r"\b(no|nope|don'?t|do\s+not|stop|wait|cancel|change|modify|update|remove|add|instead|actually)\b",
+    r"\b(no|nope|don'?t|do\s+not|stop|wait|cancel|change|modify|update|remove|add|instead|actually"
+    # Hinglish negatives / change requests.
+    r"|nahi|nahin|nai|mat|ruko|ruk\s+jao|abhi\s+nahi|badal\w*|hata\w*|cancel\s+kar\w*|aur|jod\w*)\b",
     re.IGNORECASE,
 )
 
 _HIGH_VALUE_AFFIRM_RE = re.compile(
-    r"\b(high[- ]?value|above\s*2,?000|over\s*2,?000|more\s+than\s*2,?000|2,?000\+|large\s+order|yes,?\s+confirm\s+the\s+total|confirm\s+high\s+value|confirm\s+total)\b",
+    r"\b(2,?000\s+se\s+(?:upar|zyada|jyada)|zyada\s+total|total\s+(?:theek|thik)\s+hai|high[- ]?value|above\s*2,?000|over\s*2,?000|more\s+than\s*2,?000|2,?000\+|large\s+order|yes,?\s+confirm\s+the\s+total|confirm\s+high\s+value|confirm\s+total)\b",
     re.IGNORECASE,
 )
 
 _BUDGET_ACK_RE = re.compile(
-    r"\b(budget|overage|exceed(?:s|ing)?|over\s+my\s+budget|acknowledge|okay\s+with\s+the\s+higher\s+price|fine\s+to\s+exceed)\b",
+    r"\b(budget\s+se\s+(?:upar|zyada)\s+(?:theek|thik|chalega)|overage|exceed(?:s|ing)?|over\s+my\s+budget|acknowledge|okay\s+with\s+the\s+higher\s+price|fine\s+to\s+exceed)\b",
     re.IGNORECASE,
 )
 
@@ -76,7 +87,7 @@ def user_explicitly_confirmed_high_value(message: str) -> bool:
 def user_explicitly_acknowledged_budget(message: str) -> bool:
     """Return True if the user acknowledged exceeding their budget limit."""
     cleaned = message.strip()
-    if re.search(r"\b(no|nope|don'?t|do\s+not|stop|cancel)\b", cleaned, re.IGNORECASE):
+    if re.search(r"\b(no|nope|don'?t|do\s+not|stop|cancel|nahi|nahin|mat)\b", cleaned, re.IGNORECASE):
         return False
     return bool(_BUDGET_ACK_RE.search(cleaned) or _AFFIRMATIVE_RE.search(cleaned))
 

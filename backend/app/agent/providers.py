@@ -65,6 +65,8 @@ class LLMResponse:
     text: str = ""
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     needs_clarification: bool = False
+    input_tokens: int | None = None
+    output_tokens: int | None = None
 
 
 def _clean_json_schema(schema: dict[str, Any]) -> dict[str, Any]:
@@ -357,7 +359,22 @@ class GeminiProvider(LLMProvider):
             if isinstance(fallback_text, str) and fallback_text:
                 text_parts.append(fallback_text)
 
-        return LLMResponse(text="".join(text_parts).strip(), tool_calls=tool_calls)
+        usage = getattr(response, "usage_metadata", None)
+        in_tok = getattr(usage, "prompt_token_count", None) if usage is not None else None
+        out_tok = None
+        if usage is not None:
+            parts = [
+                getattr(usage, "candidates_token_count", None),
+                getattr(usage, "thoughts_token_count", None),
+            ]
+            ints = [p for p in parts if isinstance(p, int)]
+            out_tok = sum(ints) if ints else None
+        return LLMResponse(
+            text="".join(text_parts).strip(),
+            tool_calls=tool_calls,
+            input_tokens=in_tok if isinstance(in_tok, int) else None,
+            output_tokens=out_tok,
+        )
 
 
 class GroqProvider(LLMProvider):
@@ -483,7 +500,15 @@ class GroqProvider(LLMProvider):
                 )
             )
 
-        return LLMResponse(text=text, tool_calls=tool_calls)
+        usage = getattr(response, "usage", None)
+        in_tok = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        out_tok = getattr(usage, "completion_tokens", None) if usage is not None else None
+        return LLMResponse(
+            text=text,
+            tool_calls=tool_calls,
+            input_tokens=in_tok if isinstance(in_tok, int) else None,
+            output_tokens=out_tok if isinstance(out_tok, int) else None,
+        )
 
 
 def build_llm_provider(settings: Settings) -> LLMProvider:

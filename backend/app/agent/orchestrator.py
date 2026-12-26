@@ -3,7 +3,9 @@
 Strict guarantees:
 - Calls ONLY the remote ``/mcp`` Streamable HTTP endpoint via ``MCPBridge``
   forwarding the authenticated caller's Bearer token.
-- Never imports commerce services (``catalog``, ``cart``, ``orders``, ``guards``).
+- Never imports commerce services (``catalog``, ``cart``, ``orders``, ``guards``);
+  every cart/order read or write goes through ``/mcp``. (Read-only preference
+  memory is summarised from the caller's own orders in ``agent.context``.)
 - Enforces deterministic Python confirmation checks before forwarding
   ``place_order`` or budget-overage acknowledgements to ``/mcp``.
 - Persists conversations and redacted tool traces scoped strictly to ``user.id``.
@@ -31,6 +33,15 @@ from backend.app.agent.confirmation import (
     extract_latest_pending_preview,
     user_explicitly_acknowledged_budget,
     user_explicitly_confirmed_high_value,
+)
+from backend.app.agent.context import (
+    TurnContext,
+    build_preference_memory,
+    compact_cart,
+    extract_recent_catalog,
+    fetch_weather,
+    local_time_context,
+    render_context_block,
 )
 from backend.app.agent.mcp_bridge import MCPBridge, MCPBridgeError, MCPToolResult
 from backend.app.agent.prompts import (
@@ -228,6 +239,36 @@ def _guard_agent_tool_call(
     return None
 
 
+async def _build_turn_context(
+    *,
+    session: Session,
+    user: User,
+    bridge: MCPBridge,
+    allowed_tool_names: set[str],
+    recent_history: list[Message],
+    settings: Settings,
+) -> TurnContext:
+    """Gather grounding facts; every piece is optional and failures degrade silently."""
+    ctx = TurnContext()
+    if "view_cart" in allowed_tool_names:
+        try:
+            cart_result = await bridge.call_tool("view_cart", {})
+            if not cart_result.is_error:
+                ctx.cart = compact_cart(cart_result.data)
+        except MCPBridgeError:
+            ctx.cart = None
+    ctx.recent_dishes, ctx.recent_restaurants = extract_recent_catalog(recent_history)
+    try:
+        ctx.preferences = build_preference_memory(session, user)
+    except Exception:  # pragma: no cover - never block a turn on memory
+        logger.warning("Preference memory unavailable for this turn.")
+        ctx.preferences = None
+    ctx.meal_period, ctx.local_time = local_time_context(settings.clock_tz)
+    if settings.weather_enabled:
+        ctx.weather = await fetch_weather(user.city)
+    return ctx
+
+
 def list_conversations(session: Session, user: User) -> ConversationListResponse:
     """List conversations belonging strictly to the authenticated user."""
     rows = session.scalars(
@@ -378,6 +419,7 @@ async def run_agent_turn(
     )
 
     tool_traces: list[dict[str, Any]] = []
+    usage = {"llm_calls": 0, "input_tokens": 0, "output_tokens": 0, "usage_reported": False}
     preview_called_this_turn = False
     placed_this_turn = False
     final_text = ""
@@ -525,12 +567,33 @@ async def run_agent_turn(
                     },
                 )
             else:
+                if settings.agent_context_enabled:
+                    turn_ctx = await _build_turn_context(
+                        session=session,
+                        user=user,
+                        bridge=bridge,
+                        allowed_tool_names=allowed_tool_names,
+                        recent_history=recent_history,
+                        settings=settings,
+                    )
+                    system_prompt = build_system_prompt(
+                        user,
+                        high_value_threshold_inr=settings.high_value_threshold_inr,
+                        pending_preview=pending_preview,
+                        context_block=render_context_block(turn_ctx),
+                    )
                 for step in range(1, settings.agent_max_steps + 1):
                     llm_response = await active_provider.generate(
                         system_prompt=system_prompt,
                         messages=llm_messages,
                         tools=discovered_tools,
                     )
+                    usage["llm_calls"] += 1
+                    if isinstance(getattr(llm_response, "input_tokens", None), int):
+                        usage["input_tokens"] += llm_response.input_tokens
+                        usage["usage_reported"] = True
+                    if isinstance(getattr(llm_response, "output_tokens", None), int):
+                        usage["output_tokens"] += llm_response.output_tokens
 
                     if not llm_response.tool_calls:
                         final_text = redact_secrets(
@@ -706,5 +769,6 @@ async def run_agent_turn(
             "conversation_id": conv.id,
             "assistant_message_id": assistant_msg.id,
             "tool_call_count": len(tool_traces),
+            "usage": usage,
         },
     )
