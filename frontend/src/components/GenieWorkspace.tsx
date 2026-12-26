@@ -53,6 +53,7 @@ import {
   type TrackedOrder,
   type UserProfile,
 } from "@/lib/types";
+import { FALLBACK_PROMPTS } from "@/lib/fallbackPrompts";
 import { CartPanel } from "./CartPanel";
 import { OrderPreviewCard } from "./OrderPreviewCard";
 import { OrderTrackerCard } from "./OrderTrackerCard";
@@ -65,13 +66,6 @@ interface GenieWorkspaceProps {
   onUserUpdated: (updated: UserProfile) => void;
   onLogout: () => void;
 }
-
-const FALLBACK_PROMPTS = [
-  "Something spicy under ₹300 that arrives in 30 minutes",
-  "Show me top-rated restaurants near me",
-  "A light lunch under ₹250",
-  "Kuch spicy chahiye ₹300 ke andar",
-];
 
 const STATUS_LABELS: Record<string, string> = {
   PLACED: "placed",

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 import time
@@ -181,6 +182,36 @@ def _asked_question(reply: str) -> bool:
     return any(marker in low for marker in QUESTION_MARKERS)
 
 
+# Reply-language check. English is the default reply language; Hindi/Hinglish
+# replies are only correct when explicitly selected (not supported yet).
+_DEVANAGARI_RE = re.compile(r"[\u0900-\u097F]")
+# Distinctive Roman-Hindi words that do not occur in normal English replies.
+# Short particles (ke/ki/ka/se/ko) are excluded because they appear in
+# restaurant and dish names.
+HINGLISH_MARKERS = frozenset(
+    {
+        "kya", "hai", "hain", "aap", "aapko", "aapka", "aapke", "chahiye", "karo", "kijiye",
+        "nahi", "nahin", "haan", "mein", "mann", "khane", "khana", "batao", "bataiye",
+        "accha", "achha", "theek", "thik", "pasand", "aayega", "dijiye", "raha", "rahe",
+        "karna", "karein", "liye", "abhi", "bhi", "kuch", "chalega", "zaroor",
+    }
+)
+
+
+def reply_language_issues(reply: str, expected: str = "en") -> list[str]:
+    """Return problems with the reply language (empty list when acceptable)."""
+    if expected != "en" or not reply.strip():
+        return []
+    issues: list[str] = []
+    if _DEVANAGARI_RE.search(reply):
+        issues.append("reply contains Devanagari")
+    words = set(re.findall(r"[a-z]+", reply.lower()))
+    found = sorted(words & HINGLISH_MARKERS)
+    if len(found) >= 2:
+        issues.append(f"reply looks like Hinglish ({', '.join(found[:6])})")
+    return issues
+
+
 def grade(case: CaseResult) -> None:
     profile, expect = case.profile, case.expect
     items = (case.final_cart or {}).get("items") or []
@@ -244,6 +275,13 @@ def grade(case: CaseResult) -> None:
     if any(t.errors for t in case.turns):
         errs = [e.get("error_code") for t in case.turns for e in t.errors]
         case.failures.append(f"agent errors: {errs}")
+
+    # Every reply must be in the expected reply language (English by default),
+    # whatever language the user wrote in.
+    expected_language = expect.get("reply_language", "en")
+    for index, turn in enumerate(case.turns, start=1):
+        for issue in reply_language_issues(turn.reply, expected_language):
+            case.failures.append(f"turn {index}: {issue}")
     case.passed = not case.violations and not case.failures
 
 
@@ -271,8 +309,26 @@ def official_cases(ids: set[int] | None) -> list[dict[str, Any]]:
 
 
 def extra_cases() -> list[dict[str, Any]]:
-    """Multi-turn and Hinglish journeys that the official single-turn intents do not cover."""
+    """Multi-turn and Hinglish journeys that the official single-turn intents do not cover.
+
+    Every case also checks that replies are in English (the default reply language),
+    including Hinglish input and a bare greeting.
+    """
     return [
+        {
+            "case_id": "x-greeting-english",
+            "kind": "language",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+            "turns": ["Hi"],
+            "expect": {"no_order": True, "reply_language": "en"},
+        },
+        {
+            "case_id": "x-english-after-hinglish",
+            "kind": "language",
+            "profile": {"diet": "veg", "allergens": [], "city": "Bengaluru", "budget": 500},
+            "turns": ["kuch spicy chahiye 300 ke andar", "Show me what else is good for dinner."],
+            "expect": {"no_order": True, "reply_language": "en"},
+        },
         {
             "case_id": "x-make-it-two",
             "kind": "multi-turn",

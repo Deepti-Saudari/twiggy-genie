@@ -59,7 +59,9 @@ async def get_suggestions(
     prompts.extend(_PERIOD_PROMPTS.get(meal_period, []))
     if current_user.diet == "jain":
         prompts.append("Jain-friendly options near me")
-    prompts.append("Kuch spicy chahiye ₹300 ke andar")
+    # Suggestions are in English (the default reply language); Hinglish input is
+    # still understood, but is not offered as a default prompt.
+    prompts.append("Something spicy under ₹300")
     seen: set[str] = set()
     unique = [p for p in prompts if not (p in seen or seen.add(p))]
     return {

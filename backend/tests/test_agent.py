@@ -936,6 +936,37 @@ def test_make_it_two_multiturn_uses_cart_context_and_set_mode(live_agent_env):
         assert [(i["dish_id"], i["quantity"]) for i in cart["items"]] == [("D0005", 2)]
 
 
+def test_hinglish_input_keeps_english_reply_language_across_turns(live_agent_env):
+    """Hinglish input is passed through for understanding, but the trusted prompt keeps
+    English as the reply language on every turn, even after an earlier Hinglish reply."""
+    base_url, factory, provider = live_agent_env
+    user = _create_eval_token(base_url, diet="veg", allergens=[])
+    h = {"Authorization": f"Bearer {user['token']}"}
+    english_rule = "REPLY LANGUAGE (trusted system setting): English."
+    reminder = "REMINDER: Reply in English only, whatever language the user or earlier messages use."
+    with httpx.Client(timeout=20.0) as http:
+        first = len(provider.seen_system_prompts)
+        # Simulate a model that drifted into Hinglish earlier in the conversation.
+        provider.push(LLMResponse(text="Kya khane ka mann hai? Kuch spicy chahiye?"))
+        _, conv = _chat(http, base_url, h, "kuch spicy chahiye 300 ke andar")
+        provider.push(LLMResponse(text="Here are some spicy options under ₹300."))
+        _chat(http, base_url, h, "haan, aur kuch dikhao", conv)
+
+        turn_prompts = provider.seen_system_prompts[first:]
+        assert len(turn_prompts) == 2
+        for prompt in turn_prompts:
+            assert english_rule in prompt
+            assert prompt.rstrip().endswith(reminder)
+            assert "reply in the user's style" not in prompt.lower()
+            assert "reply in simple hinglish" not in prompt.lower()
+
+        # The user's Hinglish words reach the model unchanged (understanding is preserved),
+        # and the earlier Hinglish reply in history does not change the trusted setting.
+        last_messages = provider.seen_messages[-1]
+        assert last_messages[-1].role == "user" and last_messages[-1].content == "haan, aur kuch dikhao"
+        assert any(m.role == "assistant" and "Kya khane" in (m.content or "") for m in last_messages)
+
+
 def test_hinglish_confirmation_places_and_negation_blocks(live_agent_env):
     base_url, factory, provider = live_agent_env
     user = _create_eval_token(base_url, diet="veg", allergens=[])

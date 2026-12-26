@@ -119,3 +119,17 @@ def test_suggestions_are_contextual_and_use_own_history(env):
     body = client.get("/api/suggestions", headers=regular).json()
     assert body["has_order_history"] is True
     assert body["prompts"][0].startswith("Reorder my usual")
+
+
+def test_default_suggestions_are_english_only(env):
+    from evaluation.live_remote import reply_language_issues
+
+    client = env
+    for diet in ("jain", "veg", "nonveg"):
+        body = client.get("/api/suggestions", headers=_user(client, diet=diet)).json()
+        assert body["prompts"], diet
+        for prompt in body["prompts"]:
+            assert reply_language_issues(prompt) == [], prompt
+            assert "chahiye" not in prompt.lower() and "ke andar" not in prompt.lower(), prompt
+    jain = client.get("/api/suggestions", headers=_user(client, diet="jain")).json()
+    assert "Something spicy under ₹300" in jain["prompts"]
