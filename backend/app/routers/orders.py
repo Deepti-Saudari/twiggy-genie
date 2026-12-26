@@ -2,7 +2,14 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+import asyncio
+import json
+import time
+from collections.abc import AsyncIterator
+from types import SimpleNamespace
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from backend.app.config import get_settings
@@ -100,6 +107,74 @@ def retrieve_order(
             status_code=exc.http_status,
             detail=exc.to_payload(),
         ) from exc
+
+
+TERMINAL_ORDER_STATES = frozenset({"DELIVERED", "CANCELLED"})
+
+
+@router.get("/{order_id}/events")
+async def stream_order_events(
+    order_id: str,
+    request: Request,
+    poll_seconds: float = Query(default=3.0, ge=0.2, le=30.0),
+    max_seconds: int = Query(default=900, ge=1, le=1800),
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+) -> StreamingResponse:
+    """G3: push live status changes for one caller-owned order via Server-Sent Events.
+
+    Emits ``status`` (full order snapshot) whenever the lifecycle advances,
+    ``heartbeat`` every ~15s, and ``end`` on a terminal state or after
+    ``max_seconds``. Ownership is checked before streaming starts; a foreign or
+    unknown order returns 404 exactly like ``GET /api/orders/{id}``.
+    """
+    settings = get_settings()
+    owner = SimpleNamespace(id=current_user.id)
+    try:
+        first = get_order(session, owner, order_id, settings=settings)  # type: ignore[arg-type]
+    except OrderServiceError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.to_payload()) from exc
+    finally:
+        session.close()  # never hold a pooled connection while idle-streaming
+
+    def _sse(event: str, data: dict) -> str:
+        return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+
+    async def generator() -> AsyncIterator[str]:
+        last_status = first.status
+        yield _sse("status", first.model_dump(mode="json"))
+        if last_status in TERMINAL_ORDER_STATES:
+            yield _sse("end", {"order_id": order_id, "status": last_status, "reason": "terminal"})
+            return
+        started = time.monotonic()
+        last_beat = started
+        while time.monotonic() - started < max_seconds:
+            await asyncio.sleep(poll_seconds)
+            if await request.is_disconnected():
+                return
+            try:
+                snapshot = get_order(session, owner, order_id, settings=settings)  # type: ignore[arg-type]
+            except OrderServiceError:
+                yield _sse("end", {"order_id": order_id, "reason": "unavailable"})
+                return
+            finally:
+                session.close()
+            if snapshot.status != last_status:
+                last_status = snapshot.status
+                yield _sse("status", snapshot.model_dump(mode="json"))
+                if last_status in TERMINAL_ORDER_STATES:
+                    yield _sse("end", {"order_id": order_id, "status": last_status, "reason": "terminal"})
+                    return
+            elif time.monotonic() - last_beat >= 15:
+                last_beat = time.monotonic()
+                yield _sse("heartbeat", {"order_id": order_id, "status": last_status})
+        yield _sse("end", {"order_id": order_id, "status": last_status, "reason": "timeout"})
+
+    return StreamingResponse(
+        generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/{order_id}/cancel", response_model=OrderResponse)

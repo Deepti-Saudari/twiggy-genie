@@ -18,6 +18,7 @@ from backend.app.routers.chat import router as chat_router
 from backend.app.routers.health import router as health_router
 from backend.app.routers.orders import router as orders_router
 from backend.app.routers.profile import router as profile_router
+from backend.app.routers.suggestions import router as suggestions_router
 from mcp_server.client import BackendAPIClient
 from mcp_server.server import build_protected_mcp_endpoint, create_mcp_server
 
@@ -64,9 +65,13 @@ def create_app(*, enable_mcp: bool = True) -> FastAPI:
         eval_token_per_min=settings.eval_token_rate_limit_per_min,
         auth_per_min=settings.auth_rate_limit_per_min,
         chat_per_min=settings.chat_rate_limit_per_min,
+        mcp_per_min=settings.mcp_rate_limit_per_min,
         enabled=settings.rate_limit_enabled,
     )
-    application.add_middleware(SecurityHeadersMiddleware)
+    application.add_middleware(
+        SecurityHeadersMiddleware,
+        hsts=settings.app_env == "production",
+    )
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
@@ -81,6 +86,7 @@ def create_app(*, enable_mcp: bool = True) -> FastAPI:
     application.include_router(cart_router)
     application.include_router(orders_router)
     application.include_router(chat_router)
+    application.include_router(suggestions_router)
 
     if mcp_server is not None and mcp_client is not None:
         protected_mcp = build_protected_mcp_endpoint(mcp_server, mcp_client)

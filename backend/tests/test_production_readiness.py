@@ -114,3 +114,40 @@ def test_verify_dataset_dir_and_zip_traversal_blocked(tmp_path: Path):
         zf.writestr("../escape.txt", "nope")
     with pytest.raises(ValueError, match="Unsafe archive entry"):
         _safe_extract_zip(evil_zip, tmp_path / "dest")
+
+
+def test_rate_limit_client_ip_ignores_spoofed_left_forwarded_hops():
+    from backend.app.middleware import client_ip_from_scope
+
+    def scope(headers):
+        return {"type": "http", "headers": [(k.encode(), v.encode()) for k, v in headers], "client": ("10.0.0.9", 1234)}
+
+    # Left-most X-Forwarded-For entries are attacker-controlled; the proxy appends the real hop.
+    assert client_ip_from_scope(scope([("x-forwarded-for", "1.2.3.4, 203.0.113.7")])) == "203.0.113.7"
+    assert client_ip_from_scope(scope([("cf-connecting-ip", "198.51.100.2"), ("x-forwarded-for", "1.1.1.1")])) == "198.51.100.2"
+    assert client_ip_from_scope(scope([])) == "10.0.0.9"
+
+
+def test_pure_asgi_rate_limiter_returns_429_with_retry_after(monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from backend.app.middleware import SecurityHeadersMiddleware, SimpleRateLimitMiddleware
+
+    app = FastAPI()
+
+    @app.post("/api/auth/login")
+    def login():
+        return {"ok": True}
+
+    app.add_middleware(SimpleRateLimitMiddleware, auth_per_min=2)
+    app.add_middleware(SecurityHeadersMiddleware, hsts=True)
+    client = TestClient(app)
+    assert client.post("/api/auth/login").status_code == 200
+    assert client.post("/api/auth/login").status_code == 200
+    blocked = client.post("/api/auth/login")
+    assert blocked.status_code == 429
+    assert blocked.json()["detail"]["error_code"] == "RATE_LIMIT_EXCEEDED"
+    assert int(blocked.headers["retry-after"]) >= 1
+    assert blocked.headers["x-frame-options"] == "DENY"
+    assert "max-age" in blocked.headers["strict-transport-security"]
