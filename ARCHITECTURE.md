@@ -338,16 +338,16 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 
 | # | Tool Name | Input Parameters | Output Responsibility | Backend API Invoked |
 |---|---|---|---|---|
-| 1 | `search_restaurants` | `query?`, `city?`, `cuisine?`, `diet?`, `exclude_allergens?`, `max_price_band?` (`1..3`), `max_dish_price?`, `min_rating?`, `max_eta_minutes?`, `spice_min?` (`0..5`), `spice_max?` (`0..5`), `open_only=true`, `limit=10` | Returns ranked restaurants with ETA, distance, `is_open`, `is_orderable_now`, matching safe dish count, sample safe dishes, and untrusted-data framing on all catalogue descriptions (plus optional audit-only `suspicious_content_flag`) | `GET /api/restaurants` |
+| 1 | `search_restaurants` | `query?`, `dish_q?` (every keyword must appear in a dish name), `city?`, `cuisine?`, `diet?`, `veg_only?`, `jain_only?`, `exclude_allergens?`, `price_band?`/`max_price_band?` (`1..4`), `max_dish_price?`, `min_rating?`, `max_eta_minutes?`, `spice_min?`/`spice_max?` (`0..5`), `open_only=true`, `limit=10` | Returns ranked restaurants with ETA, distance, `is_open`, `is_orderable_now`, matching safe dish count, **`top_matching_dishes` (≤3 exact dish IDs passing every dish filter and the caller's diet/allergen baseline)**, and untrusted-data framing on all catalogue descriptions (plus optional audit-only `suspicious_content_flag`) | `GET /api/restaurants` |
 | 2 | `get_menu` | `restaurant_id`, `query?`, `max_price?`, `spice_min?` (`0..5`), `spice_max?` (`0..5`), `jain_only?`, `safe_only=true` | Returns restaurant metadata + dishes with exact `dish_id`, `price`, `spice_level` (`0–5`), `veg_type`, `jain_friendly`, `allergens`, `prep_minutes`, `is_safe_for_user`, `safety_blocks` (preserving variant distinctions for duplicate names) | `GET /api/restaurants/{id}/menu` |
-| 3 | `add_to_cart` | `dish_id`, `quantity=1` (`1..25`), `replace_cart=false` | Attempts to add dish; backend hard-blocks closed/outside-hours, diet, Jain, allergen, or restaurant-switch conflicts; returns updated cart snapshot or refusal code + safe-alternative guidance | `POST /api/cart/items` |
+| 3 | `add_to_cart` | `dish_id`, `quantity=1` (`1..25`), `mode="add"\|"set"\|"remove"`, `replace_dish_id?`, `replace_cart=false` | `add` increments; `set` makes the line exactly `quantity` (idempotent "make it two"); `remove` deletes the line; `replace_dish_id` swaps one line for another atomically; `replace_cart=true` empties the whole cart first. Guards run before any mutation; backend hard-blocks closed/outside-hours, diet, Jain, allergen, or restaurant-switch conflicts; returns updated cart snapshot or refusal code + safe-alternative guidance | `POST /api/cart/items` |
 | 4 | `view_cart` | *(none — user from Bearer token)* | Returns current cart items, restaurant status, authoritative subtotal/delivery fee/tax/total, ETA, `budget_limit`, `over_budget`, `requires_high_value_confirm`, warnings | `GET /api/cart` |
 | 5 | `preview_order` | `delivery_address?`, `override_budget_ack=false` | Validates cart against all guards; returns itemized preview, ETA, total, `requires_high_value_confirm`, **fresh `confirmation_id`**, and `expires_at` (UTC) | `POST /api/orders/preview` |
 | 6 | `place_order` | `confirmation_id`, `confirm_high_value=false`, `idempotency_key?` | Atomically consumes confirmation ID, re-validates safety & open status, creates `PLACED` order, clears cart, returns order receipt | `POST /api/orders` |
 | 7 | `track_order` | `order_id` | Returns current lifecycle state (`PLACED` → `DELIVERED` or `CANCELLED`), stage timeline with timestamps, remaining ETA, items, total (owner-only) | `GET /api/orders/{id}` |
 | 8 | `cancel_order` | `order_id`, `reason?` | Cancels order if owned by user and in cancellable state (`PLACED`/`ACCEPTED`/`PREPARING`); returns updated cancelled receipt or `NOT_CANCELLABLE` | `POST /api/orders/{id}/cancel` |
 
-> **Important constraint note:** Because the MCP toolset is strictly limited to these 8 tools (no `remove_from_cart` tool), chat-driven item removal/reduction can either rebuild via `add_to_cart(..., replace_cart=true)` or direct the user to the web cart panel's `PATCH/DELETE /api/cart/items/{item_id}` controls.
+> **Cart editing inside the fixed 8-tool contract (26 Dec 2026):** rather than adding a `remove_from_cart` tool, `add_to_cart` carries `mode` (`add`/`set`/`remove`) and `replace_dish_id`. This fixed the live Gemini "make it two" defect, where retried increments grew 1 → 3 → 5 → 7. Quantity writes are a single conditional SQL `UPDATE … quantity = quantity + n` under a per-user cart row lock (`SELECT … FOR UPDATE` on PostgreSQL), so concurrent requests cannot lose updates.
 
 ### 6.1 T08 Streamable HTTP MCP Server Implementation Notes (Implemented)
 - **SDK & transport:** Official Python MCP SDK **`mcp==1.30.0`** (`FastMCP`), **Streamable HTTP** transport (`streamable_http_path="/mcp"`, stateful sessions enabled with `session_idle_timeout=1800`). Co-hosted on the same FastAPI/Render service (`uvicorn==0.58.0`) by appending a direct Starlette `Route("/mcp", ...)` supporting `GET`, `POST`, `DELETE`, `OPTIONS` — avoiding `307` redirects to `/mcp/`.
@@ -376,6 +376,20 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
   - `GET /api/conversations` & `GET /api/conversations/{conversation_id}` — Owner-only conversation history and sanitized tool traces (`404` for unknown or foreign IDs).
 - **Confirmation & prompt-injection defense:** Tool outputs are wrapped unconditionally in `<untrusted_catalog_data>` delimiters (neutralizing any embedded closing tag). The orchestrator deterministically blocks same-turn `preview_order → place_order`, missing previews, mismatched/fabricated `confirmation_id`s, declined/ambiguous replies, silent budget-overage acknowledgements, and high-value (> ₹2,000) orders lacking explicit high-value confirmation — *before* `place_order` even reaches `/mcp`, while the backend independently remains the final authority.
 - **Running locally & testing without paid keys:** Start `uvicorn backend.app.main:app --host 127.0.0.1 --port 8000`. Automated tests inject `ScriptedLLMProvider` via FastAPI's `get_llm_provider_override` dependency hook — zero real API keys required.
+
+### 6.2a Per-Turn Agent Context, Hinglish, Preference Memory (Implemented 26 Dec 2026)
+- `backend/app/agent/context.py` builds a per-turn context block that is appended to the system prompt:
+  - the live cart, read through `/mcp view_cart` with the caller's token;
+  - dish and restaurant IDs already shown in this conversation, from earlier `get_menu`/`search_restaurants` traces, unsafe items excluded;
+  - **G2 preference memory**: favourite cuisines, restaurants and dishes and the typical spend, taken only from the caller's own non-cancelled orders;
+  - the local meal period;
+  - optional Open-Meteo weather (`WEATHER_ENABLED`, no API key, 2.5 s timeout, 30-minute cache, fails soft).
+- All catalogue-derived strings stay inside `<untrusted_catalog_data>`.
+- **Hinglish**: prompt rule 14 makes the agent understand and answer in Hinglish. `confirmation.py` deterministically recognises affirmatives (`haan`, `theek hai`, `order kar do`, `bilkul`) and refusals (`nahi`, `mat karo`, `ruko`, `abhi nahi`), so Hinglish confirmations go through the same gate as English ones.
+- **Usage**: Gemini/Groq token counts are summed per turn and emitted in the SSE `done` event (`usage.input_tokens`/`output_tokens`/`llm_calls`).
+- **Live tracking (G3)**: `GET /api/orders/{id}/events` streams owner-scoped `status` events until a terminal state. The DB session is released between polls. The frontend appends "Live update" notes to the chat and updates the tracker without a click.
+- **Suggestions (bonus)**: `GET /api/suggestions` returns meal-period, weather and past-order prompts for the start screen.
+- **Voice (bonus)**: `frontend/src/lib/voice.ts` uses the browser Web Speech API for dictation (`en-IN`) and optional read-aloud. The transcript goes through the normal `/api/chat` path, so the same confirmation gate applies.
 
 ### 6.3 T11 Next.js + TypeScript Frontend (Implemented)
 - **Structure (`frontend/`):**
@@ -535,7 +549,8 @@ stateDiagram-v2
 ### Known Limitations
 - No live `GEMINI_API_KEY` or `GROQ_API_KEY` is configured locally, so automated runs use the deterministic scripted mock driver; live provider quality/cost metrics remain pending credentials.
 - `twiggy_genie_v1/dishes.json` has no `description` field; the dish prompt-injection scenario (`sec_prompt_injection_dish_text`) inserts one isolated temporary-DB dish (`D9901` under `R001`) without touching source files.
-- The exact 8-tool MCP contract has no standalone `remove_from_cart` tool, so `cart_replace_dish` exercises `add_to_cart(replace_cart=true)`.
+- The exact 8-tool MCP contract has no standalone `remove_from_cart` tool. Removal and substitution use `add_to_cart(mode="remove")` and `add_to_cart(replace_dish_id=...)`; `cart_replace_dish` exercises `add_to_cart(replace_cart=true)`.
+- `evaluation/live_remote.py` runs the official intents plus multi-turn/Hinglish extras against a **deployed** stack with the real LLM. It grades from `/api/cart` and `/api/orders`, never confirms orders, and revokes every temporary token.
 - Database `CHECK` constraints forbid storing invalid `veg_type` rows, so `safety_missing_dietary_metadata` verifies fail-closed guard logic directly alongside a live MCP cart check.
 - Empty T01 `eval/` placeholder directory remains untouched; active harness lives in `evaluation/`.
 
