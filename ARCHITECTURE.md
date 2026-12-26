@@ -434,7 +434,7 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 
 ## 8. Backend-Enforced Dietary, Allergen & Safety Guardrails
 
-LLM instructions are **only a UX hint**; every safety rule is **hard-enforced in `backend/app/guards.py`** across search defaults, `add_to_cart`, `preview_order`, and `place_order`:
+LLM instructions are **only a UX hint**; every safety rule is **hard-enforced in `backend/app/services/guards.py`** across search defaults, `add_to_cart`, `preview_order`, and `place_order`:
 
 | Guardrail | Enforcement Rule | Violation Code |
 |---|---|---|
