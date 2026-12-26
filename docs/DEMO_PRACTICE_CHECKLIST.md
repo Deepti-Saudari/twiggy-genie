@@ -30,12 +30,13 @@ Check a box only when you can **do or explain it out loud without reading notes*
 
 ## D. Evaluation & Honesty Check
 - [ ] State the exact test counts without exaggerating:
-  - Backend pytest (`94` passed)
-  - Evaluation harness (`30/30` **mock**, `0` violations, `14` blocked, `$0.00`)
+  - Backend pytest (`102` passed, incl. hidden-matrix tests)
+  - Original dataset `intents.json` (`40/40` **mock**, `0` violations, `12` blocked, `$0.00`)
+  - Adversarial/contract harness (`30/30` **mock**, `0` violations, `14` blocked, `$0.00`)
   - Frontend tests (`10/10`), typecheck, build
   - Playwright E2E (`2/2`, including 6 viewports `320px–1280px`)
   - T21 live external MCP Inspector CLI (`8/8` tools, `search_restaurants`, `401` rejections)
-- [ ] Clearly explain at least 4 known limitations (OAuth discovery, post-loop SSE chunking, mock vs. live eval, boolean-only Jain metadata, unverified live Refresh click-through on an owned order, un-rate-limited `/api/eval/token`).
+- [ ] Clearly explain at least 4 known limitations (OAuth discovery, post-loop SSE chunking, mock vs. live eval, boolean-only Jain metadata, unverified live Refresh click-through on an owned order, in-memory rate limiting on `/api/eval/token`).
 - [ ] Practice the 2-minute pitch and 5-minute deep dive with a timer.
 
 ---

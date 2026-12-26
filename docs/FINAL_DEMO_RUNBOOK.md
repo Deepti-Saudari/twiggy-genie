@@ -57,7 +57,7 @@ Expected output:
 | `10:00 – 11:30` | 6. Confirmation Safety | 1.5 min | Reject preview (0 orders), then re-preview & Confirm (`PLACED`) |
 | `11:30 – 13:30` | 7. Guardrails Demo | 2 min | Blocked dairy/non-veg dish + budget warning vs. ₹2,000 high-value rule |
 | `13:30 – 15:30` | 8. Order Tracking & Refresh | 2 min | Lifecycle progression, `Refresh Status` fast-path, rejected cancel sync |
-| `15:30 – 18:00` | 9. Automated Evaluation & Tests | 2.5 min | 30/30 mock eval, 94 pytest, 10 frontend, 2 Playwright E2E |
+| `15:30 – 18:00` | 9. Automated Evaluation & Tests | 2.5 min | 40/40 original intents + 30/30 mock eval, 102 pytest, 10 frontend, 2 E2E |
 | `18:00 – 20:00` | 10. Limitations & Q&A Transition | 2 min | Be candid about OAuth, SSE chunking, mock vs. live eval, Jain metadata |
 
 ---
@@ -186,13 +186,11 @@ Switch to **Tab 1** (`https://twiggy-genie-jade-gamma.vercel.app/`).
 
 ### Section 9 — Automated Evaluation & Verification (`15:30 – 18:00`)
 Share the **exact, verified local numbers** (clearly distinguishing **mock** from **live**):
-- **Evaluation Harness (`python -m evaluation.runner`, mock provider):**
-  - **30 / 30 scenarios passed (`100.00%`)** across 5 categories (`discovery` 7/7, `menu_and_cart` 7/7, `dietary_and_allergen_safety` 5/5, `budget_and_confirmation` 6/6, `security_and_ownership` 5/5).
-  - **0 actual guardrail violations** (**14 unsafe attempts safely blocked**).
-  - **62 total MCP tool calls** (`2.07` avg/scenario).
-  - **Latency (latest T22 run):** total `98,378.8 ms`, avg `3,279.29 ms`, median `3,242.18 ms`, P95 `4,571.72 ms`.
-  - **Cost:** **`$0.00` (mock evaluation — zero real LLM API calls).**
-- **Backend pytest (`.\.venv\Scripts\pytest.exe -q`):** **94 passed, 0 failed** (`1` pre-existing `StarletteDeprecationWarning`).
+- **Original 40-Intent Evaluation (`python -m evaluation.runner --suite original-intents`, mock):**
+  - **40 / 40 original `intents.json` passed (`100.00%`)**, **0 guardrail violations**, **12 safely blocked attempts**, `131` tool calls (`3.27` avg), latency avg `1,693.9 ms` / med `1,448.5 ms` / p95 `2,677.2 ms`, **`$0.00` (mock)**. *(4 intents genuinely have 0 matching dishes in their city and verify honest empty results.)*
+- **Adversarial & Contract Evaluation (`python -m evaluation.runner --suite scenarios`, mock):**
+  - **30 / 30 scenarios passed (`100.00%`)**, **0 guardrail violations**, **14 safely blocked**, `62` tool calls (`2.07` avg), latency avg `2,119.4 ms` / med `1,752.5 ms` / p95 `3,726.2 ms`, **`$0.00` (mock)**.
+- **Backend pytest (`.\.venv\Scripts\pytest.exe -q`):** **102 passed, 0 failed** (including 8 hidden-matrix tests covering flat `POST /api/eval/token` for all 4 diets, confirmation attacks, guardrails, security headers, and `429` rate limiting; `1` pre-existing `StarletteDeprecationWarning`).
 - **Frontend checks:** `10/10` unit tests, `tsc --noEmit` passed, `next build` (`Next.js 15.5.31`) passed.
 - **Playwright E2E (`npm run test:e2e`):** **2/2 passed** (full ordering flow + 6-viewport responsive header test across `320`, `360`, `390`, `430`, `768`, `1280px`).
 
@@ -200,10 +198,10 @@ Share the **exact, verified local numbers** (clearly distinguishing **mock** fro
 State these plainly and confidently (evaluators respect honesty far more than hand-waving!):
 1. **No OAuth 2.0 discovery on `/mcp`:** Uses direct per-user Bearer tokens (`Authorization` header), matching the competition contract.
 2. **Post-tool-loop SSE chunking:** Tool events stream live, while final assistant prose is chunked into 80-char SSE segments after the tool loop completes (`_chunk_text()` in `backend/app/agent/orchestrator.py`) rather than native token-by-token LLM streaming.
-3. **Mock vs. live evaluation:** Automated `30/30` evaluation uses a deterministic mock provider (`$0` cost). A full live-Gemini evaluation suite has not been run yet.
+3. **Mock vs. live evaluation:** Automated `40/40` and `30/30` evaluations use a deterministic mock provider (`$0` cost). A full live-Gemini evaluation suite has not been run yet.
 4. **Production Refresh click-through gap:** Deterministic `Refresh Status` is deployed and verified via OpenAPI/JS bundle and local tests, while the live click-through on a pre-existing owned order wasn't run in T18 because account `sweety` had zero orders.
 5. **Dataset Jain metadata:** Only boolean `jain_friendly` exists (no ingredient lists or cross-contamination data), so Jain enforcement fails closed conservatively.
-6. **No rate limiting / HTTP security headers middleware yet:** `POST /api/eval/token` is intentionally open for competition evaluation bootstrap.
+6. **In-memory rate limiting:** `SimpleRateLimitMiddleware` protects `/api/eval/token`, `/api/auth/*`, and `/api/chat` in-process (generous defaults avoid evaluator `429`s); multi-worker production setups should use Redis/edge limits.
 
 ---
 
@@ -235,8 +233,8 @@ npm run test:e2e
 ## 4. Evidence Worth Keeping Open / Screenshotted
 - Live `GET /api/health` JSON response (`postgresql`, `120` / `3000`, `/mcp`).
 - T21 external MCP Inspector CLI output (8 tools, `search_restaurants` result, `AUTHENTICATION_REQUIRED` / `INVALID_TOKEN` rejections).
-- Local `evaluation/reports/eval_report_latest.md` (30/30 table, 0 violations, 14 blocked).
-- Fresh terminal screenshots of `pytest` (`94 passed`), `npm test` (`10/10`), and `npm run test:e2e` (`2/2`).
+- Local `evaluation/reports/original_intents_report_latest.md` (40/40 original intents, 0 violations, 12 blocked) and `evaluation/reports/eval_report_latest.md` (30/30 table, 0 violations, 14 blocked).
+- Fresh terminal screenshots of `pytest` (`102 passed`), `npm test` (`10/10`), and `npm run test:e2e` (`2/2`).
 - Desktop (`1280px`) and mobile (`390px`) screenshots showing clean header layout and active `OrderTrackerCard`.
 
 ---

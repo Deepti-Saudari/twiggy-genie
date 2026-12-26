@@ -81,7 +81,7 @@ User types in Next.js UI (Vercel)
 
 ### Evaluation Harness (`evaluation/`)
 - Runs **30 dataset-grounded scenarios** across 5 categories through the **real** FastAPI + `/mcp` + `POST /api/chat` stack on an isolated temp SQLite DB, checking **actual database rows** (never trusting text alone).
-- Reports task success rate (`30/30 = 100.00%`), actual guardrail violations (`0`) separately from safely blocked attempts (`14`), tool calls (`62` total / `2.07` avg), latency (`total`, `avg`, `median`, `p95`), and cost (`$0.00` labeled clearly as **mock**).
+- Reports task success rate (`40/40 = 100.00%` original `intents.json` + `30/30 = 100.00%` adversarial/contract scenarios), actual guardrail violations (`0`) separately from safely blocked attempts (`12` / `14`), tool calls (`131` / `62`), latency (`total`, `avg`, `median`, `p95`), and cost (`$0.00` labeled clearly as **mock**).
 
 ### Deployment (Render + Vercel)
 - **Render (`render.yaml`):** Single Python web service (`uvicorn backend.app.main:app --host 0.0.0.0 --port $PORT`, health check `/api/health`) + managed PostgreSQL (`twiggy-genie-db`). Secrets use `sync: false`. `APP_ENV=production` refuses SQLite by default. Internal loopback URLs auto-align with `$PORT`.
@@ -104,7 +104,7 @@ User types in Next.js UI (Vercel)
 Start with the 2-minute summary above, then spend ~1 minute each on:
 1. **Why MCP + Single Service:** One Render web service hosts `/api/*`, `/api/chat`, and `/mcp` together — low operational overhead for a competition deployment, fast loopback HTTP calls inside the container, and real interoperability verified live with `@modelcontextprotocol/inspector-cli@1.0.9`.
 2. **Safety & Prompt Injection:** Mention the 8 prompt-injected restaurant descriptions in the dataset (`R007`, `R023`, `R041`, `R058`, `R077`, `R096`, `R111`, `R118`). We never hardcoded restaurant IDs or payload blocklists — instead, all catalogue text is universally wrapped in `<untrusted_catalog_data>` tags, and backend guardrails independently block unsafe items, closed restaurants, wrong addresses, and unconfirmed orders.
-3. **Engineering Rigor & Honest Trade-offs:** Share the verification suite (`94` pytest, `30/30` mock eval with `0` violations / `14` blocked, `10` frontend tests, `2` Playwright E2E incl. 6 viewports), and proactively note the three key trade-offs: Bearer-only MCP auth (no OAuth discovery), post-loop 80-char SSE chunking, and mock vs. live evaluation.
+3. **Engineering Rigor & Honest Trade-offs:** Share the verification suite (`102` pytest incl. hidden-matrix tests, `40/40` original `intents.json` mock eval with `0` violations / `12` blocked, `30/30` adversarial mock eval with `0` violations / `14` blocked, `10` frontend tests, `2` Playwright E2E incl. 6 viewports), and proactively note the three key trade-offs: Bearer-only MCP auth (no OAuth discovery), post-loop 80-char SSE chunking, and mock vs. live evaluation.
 
 ---
 
@@ -181,7 +181,7 @@ Start with the 2-minute summary above, then spend ~1 minute each on:
 ## 5. 5 Challenging Security, Trade-Off & Limitation Questions
 
 1. **"Is `POST /api/eval/token` a security vulnerability in production?"**  
-   It is a deliberate competition requirement for automated evaluation bootstrap, and it **is** our highest-ranked residual finding (Medium): it lacks IP rate limiting and cleanup, which could allow DB bloat or LLM quota abuse publicly. In a real commercial product, it would be disabled in production or restricted behind an admin API key + rate limiter.
+   It is a deliberate competition requirement for automated evaluation bootstrap (now accepting both the official flat payload and wrapped `profile`), and it **is** protected by `SimpleRateLimitMiddleware` (`120 req/min/IP` default) and `SecurityHeadersMiddleware`. Still, in-process rate limits are single-worker and unauthenticated user creation can create DB growth — in a commercial product, it would be disabled in production or restricted behind an admin API key + Redis/edge limits.
 2. **"If a prompt injection tricks Gemini into calling `add_to_cart` on a peanut dish for an allergic user, what stops it?"**  
    The backend `enforce_dish_allowed_for_user()` runs inside the database transaction on both cart add and order placement, intersecting structured `dish_allergens` against saved `user_allergens` — regardless of what the LLM says or sends.
 3. **"Does your app really stream LLM tokens?"**  
@@ -200,7 +200,7 @@ Start with the 2-minute summary above, then spend ~1 minute each on:
 - Do **NOT** claim the **live production `Refresh Status` button click-through was verified on an existing owned order** in T18 (`sweety` had zero orders; local tests + bundle/OpenAPI checks passed).
 - Do **NOT** claim **OAuth 2.0 auto-discovery** is implemented on `/mcp`.
 - Do **NOT** claim **full ingredient-level / kitchen cross-contamination Jain verification**.
-- Do **NOT** claim **rate limiting or CSP/HSTS headers** are implemented.
+- Do **NOT** claim **Redis/distributed rate limiting or CSP/HSTS headers** are implemented (we have baseline `X-Content-Type-Options`/`X-Frame-Options`/`Referrer-Policy`/`Permissions-Policy` headers and in-process sliding-window rate limits).
 - Do **NOT** claim **every possible MCP client** was tested (T21 verified `@modelcontextprotocol/inspector-cli@1.0.9` and `mcp==1.30.0`).
 - Do **NOT** claim the **dataset is redistributed in Git** (it stays untracked intentionally).
 
@@ -215,6 +215,6 @@ Start with the 2-minute summary above, then spend ~1 minute each on:
 5. **What happens on `NOT_CANCELLABLE`:** Backend returns HTTP `409` with full authoritative `details.order` snapshot; frontend `chatState.ts` syncs `trackedOrder` immediately even on error and hides **Cancel Order**.
 6. **What `Error in standalone SSE writer` means:** Benign `mcp==1.30.0` SDK teardown log (`anyio.ClosedResourceError`) on normal `DELETE /mcp` session close — not an `/api/chat` crash.
 7. **Why `thought_signature` matters on Gemini 3.5 Flash-Lite:** Gemini 3.x requires echoing opaque `thought_signature` bytes from `function_call` parts back in the next tool-result request, or it fails with `400 INVALID_ARGUMENT`.
-8. **Exact T22 verified numbers:** `94/94` backend pytest, `30/30` mock eval (`0` violations, `14` blocked, `62` tool calls, `$0.00`), `10/10` frontend unit tests, `tsc --noEmit` + `next build`, `2/2` Playwright E2E (6 viewports).
+8. **Exact verified numbers:** `102/102` backend pytest (incl. hidden matrix), `40/40` original `intents.json` mock eval (`0` violations, `12` blocked, `$0.00`), `30/30` adversarial/contract mock eval (`0` violations, `14` blocked, `$0.00`), `10/10` frontend unit tests, `tsc --noEmit` + `next build`, `2/2` Playwright E2E (6 viewports).
 9. **Three main honest limitations:** Bearer-only MCP auth (no OAuth discovery), post-loop 80-char SSE chunking, and mock-only 30/30 eval (plus unverified live Refresh click-through on an owned order & boolean-only Jain flag).
 10. **What protects against prompt injection in `R041`:** Universal `<untrusted_catalog_data>` framing in `prompts.py` plus independent backend enforcement of diets, allergens, addresses, ownership, and single-use confirmation IDs (no hardcoded ID blocklists).
