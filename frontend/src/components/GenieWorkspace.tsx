@@ -10,11 +10,25 @@ import {
 } from "react";
 import {
   APIError,
+  clearCart,
   fetchCart,
   fetchConversationDetail,
   fetchConversations,
+  fetchSuggestions,
+  removeCartItem,
   streamChatMessage,
+  streamOrderEvents,
+  updateCartItemQuantity,
+  type SuggestionsResponse,
 } from "@/lib/api";
+import {
+  describeRecognitionError,
+  getSpeechRecognitionCtor,
+  isSpeechSynthesisSupported,
+  speak,
+  stopSpeaking,
+  type RecognitionLike,
+} from "@/lib/voice";
 import {
   applySSEEvent,
   createInitialTurnState,
@@ -45,12 +59,23 @@ interface GenieWorkspaceProps {
   onLogout: () => void;
 }
 
-const STARTER_PROMPTS = [
-  "Find me a vegetarian restaurant in Hyderabad under ₹500.",
-  "Show me Jain-friendly options with no gluten.",
-  "I want something spicy under ₹300, no peanuts.",
-  "Show my current cart.",
+const FALLBACK_PROMPTS = [
+  "Something spicy under ₹300 that arrives in 30 minutes",
+  "Show me top-rated restaurants near me",
+  "A light lunch under ₹250",
+  "Kuch spicy chahiye ₹300 ke andar",
 ];
+
+const STATUS_LABELS: Record<string, string> = {
+  PLACED: "placed",
+  ACCEPTED: "accepted by the restaurant",
+  PREPARING: "being prepared",
+  OUT_FOR_DELIVERY: "out for delivery",
+  DELIVERED: "delivered. Enjoy your meal!",
+  CANCELLED: "cancelled",
+};
+
+const TERMINAL = new Set(["DELIVERED", "CANCELLED"]);
 
 export function GenieWorkspace({
   token,
@@ -73,6 +98,15 @@ export function GenieWorkspace({
   const [profileOpen, setProfileOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<"chat" | "side">("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [suggestions, setSuggestions] = useState<SuggestionsResponse | null>(null);
+  const [listening, setListening] = useState(false);
+  const [voiceSupported, setVoiceSupported] = useState(false);
+  const [ttsSupported, setTtsSupported] = useState(false);
+  const [speakReplies, setSpeakReplies] = useState(false);
+  const [liveTracking, setLiveTracking] = useState(false);
+  const recognitionRef = useRef<RecognitionLike | null>(null);
+  const speakRepliesRef = useRef(false);
+  const trackedOrderRef = useRef<TrackedOrder | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
@@ -97,6 +131,143 @@ export function GenieWorkspace({
   useEffect(() => {
     void refreshSidebarAndCart();
   }, [refreshSidebarAndCart]);
+
+  useEffect(() => {
+    setVoiceSupported(getSpeechRecognitionCtor() !== null);
+    setTtsSupported(isSpeechSynthesisSupported());
+    fetchSuggestions(token)
+      .then(setSuggestions)
+      .catch(() => setSuggestions(null));
+  }, [token]);
+
+  useEffect(() => {
+    speakRepliesRef.current = speakReplies;
+    if (!speakReplies) stopSpeaking();
+  }, [speakReplies]);
+
+  useEffect(() => {
+    trackedOrderRef.current = trackedOrder;
+  }, [trackedOrder]);
+
+  // G3: live order tracking pushed over SSE while an owned order is in flight.
+  const trackedId = trackedOrder?.order_id ?? null;
+  const trackedTerminal = trackedOrder ? TERMINAL.has(trackedOrder.status) : true;
+  useEffect(() => {
+    if (!trackedId || trackedTerminal) {
+      setLiveTracking(false);
+      return;
+    }
+    const controller = new AbortController();
+    setLiveTracking(true);
+    streamOrderEvents({
+      token,
+      orderId: trackedId,
+      signal: controller.signal,
+      onEvent: (evt) => {
+        if (evt.event !== "status") return;
+        const next = evt.data as unknown as TrackedOrder;
+        const prev = trackedOrderRef.current;
+        if (!next?.order_id || next.order_id !== trackedId) return;
+        setTrackedOrder(next);
+        setOrderLastCheckedAt(new Date().toISOString());
+        setOrderStatusUnchanged(false);
+        if (prev && prev.status !== next.status) {
+          const note = `Update: order ${next.order_id} is ${STATUS_LABELS[next.status] ?? next.status}`;
+          setMessages((msgs) => [
+            ...msgs,
+            {
+              id: `live-${next.order_id}-${next.status}`,
+              role: "assistant",
+              content: note,
+              tool_traces: [],
+              created_at: new Date().toISOString(),
+              isLiveUpdate: true,
+            },
+          ]);
+          if (speakRepliesRef.current) speak(note);
+        }
+      },
+    })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!controller.signal.aborted) setLiveTracking(false);
+      });
+    return () => controller.abort();
+  }, [token, trackedId, trackedTerminal]);
+
+  useEffect(() => {
+    return () => {
+      recognitionRef.current?.abort();
+      stopSpeaking();
+    };
+  }, []);
+
+  function toggleListening() {
+    if (listening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) return;
+    const recognition = new Ctor();
+    recognition.lang = "en-IN";
+    recognition.interimResults = true;
+    recognition.continuous = false;
+    recognition.maxAlternatives = 1;
+    let finalText = "";
+    recognition.onresult = (event) => {
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (result.isFinal) finalText += result[0].transcript;
+        else interim += result[0].transcript;
+      }
+      setInput((finalText + interim).trim());
+    };
+    recognition.onerror = (event) => {
+      if (event.error !== "aborted") setErrorBanner(describeRecognitionError(event.error));
+    };
+    recognition.onend = () => {
+      setListening(false);
+      recognitionRef.current = null;
+      const spoken = finalText.trim();
+      if (spoken) void sendMessage(spoken);
+    };
+    recognitionRef.current = recognition;
+    stopSpeaking();
+    setErrorBanner(null);
+    setListening(true);
+    try {
+      recognition.start();
+    } catch {
+      setListening(false);
+      recognitionRef.current = null;
+    }
+  }
+
+  async function handleCartMutation(
+    action: () => Promise<CartSnapshot>,
+    invalidatesPreview = true,
+  ) {
+    setErrorBanner(null);
+    try {
+      const updated = await action();
+      setCart(updated);
+      // Any cart change invalidates an existing preview (the backend also enforces this).
+      if (invalidatesPreview) setOrderPreview(null);
+    } catch (err) {
+      if (err instanceof APIError && err.status === 401) {
+        onLogout();
+        return;
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Could not update your cart.");
+      try {
+        setCart(await fetchCart(token));
+      } catch {
+        // keep last known cart
+      }
+    }
+  }
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -251,6 +422,9 @@ export function GenieWorkspace({
       abortRef.current = null;
       sendingRef.current = false;
       setIsStreaming(false);
+      if (speakRepliesRef.current && turnState.assistantMessage.content) {
+        speak(turnState.assistantMessage.content);
+      }
       // Remove completely empty assistant placeholder if an error stopped output before any text/tools.
       setMessages((prev) =>
         prev.filter(
@@ -354,7 +528,7 @@ export function GenieWorkspace({
             onClick={startNewConversation}
             disabled={isStreaming}
           >
-            + New Order Chat
+            + New chat
           </button>
           <div style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--ink-muted)", marginTop: 4 }}>
             CONVERSATIONS
@@ -413,8 +587,17 @@ export function GenieWorkspace({
                     : ""}
                   , and always shows an order preview before placing anything.
                 </p>
+                {suggestions && (
+                  <p className="context-line">
+                    {suggestions.meal_period.charAt(0).toUpperCase() + suggestions.meal_period.slice(1)} time in {user.city}
+                    {suggestions.weather
+                      ? ` · ${suggestions.weather.temperature_c}°C, ${suggestions.weather.condition}`
+                      : ""}
+                    {suggestions.has_order_history ? " · picks based on your past orders" : ""}
+                  </p>
+                )}
                 <div className="starter-grid">
-                  {STARTER_PROMPTS.map((prompt) => (
+                  {(suggestions?.prompts?.length ? suggestions.prompts : FALLBACK_PROMPTS).map((prompt) => (
                     <button
                       key={prompt}
                       type="button"
@@ -436,6 +619,9 @@ export function GenieWorkspace({
                     )}
                     {msg.isStreaming && (
                       <span className="badge badge-neutral">Working...</span>
+                    )}
+                    {msg.isLiveUpdate && (
+                      <span className="badge badge-veg">Live update</span>
                     )}
                   </div>
 
@@ -476,10 +662,27 @@ export function GenieWorkspace({
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
-                placeholder="Ask Genie to find restaurants, check menus, edit your cart, or track an order..."
+                placeholder={
+                  listening
+                    ? "Listening… speak your order"
+                    : "Ask Genie for food, edit your cart, or track an order…"
+                }
                 disabled={isStreaming}
                 aria-label="Message Genie"
               />
+              {voiceSupported && (
+                <button
+                  type="button"
+                  className={`btn btn-icon ${listening ? "btn-danger" : "btn-secondary"}`}
+                  onClick={toggleListening}
+                  disabled={isStreaming}
+                  aria-pressed={listening}
+                  aria-label={listening ? "Stop voice input" : "Speak your order"}
+                  title={listening ? "Stop listening" : "Speak your order (English or Hinglish)"}
+                >
+                  {listening ? "■" : "🎤"}
+                </button>
+              )}
               {isStreaming ? (
                 <button
                   type="button"
@@ -499,8 +702,19 @@ export function GenieWorkspace({
               )}
             </form>
             <div className="composer-hint">
-              <span>Press Enter to send &middot; Shift+Enter for new line</span>
-              <span>Orders always require explicit preview confirmation</span>
+              <span>Enter to send &middot; Shift+Enter for a new line</span>
+              {ttsSupported ? (
+                <label className="speak-toggle">
+                  <input
+                    type="checkbox"
+                    checked={speakReplies}
+                    onChange={(e) => setSpeakReplies(e.target.checked)}
+                  />
+                  Read replies aloud
+                </label>
+              ) : (
+                <span>Nothing is ordered until you confirm</span>
+              )}
             </div>
           </div>
         </main>
@@ -511,9 +725,16 @@ export function GenieWorkspace({
             user={user}
             busy={isStreaming}
             onAskGenie={(prompt) => void sendMessage(prompt)}
+            onSetQuantity={(itemId, quantity) =>
+              handleCartMutation(() => updateCartItemQuantity(token, itemId, quantity))
+            }
+            onRemoveItem={(itemId) => handleCartMutation(() => removeCartItem(token, itemId))}
+            onClearCart={() => handleCartMutation(() => clearCart(token))}
+            onRefresh={() => handleCartMutation(() => fetchCart(token), false)}
           />
           <OrderTrackerCard
             order={trackedOrder}
+            live={liveTracking}
             busy={isStreaming}
             lastCheckedAt={orderLastCheckedAt}
             statusUnchanged={orderStatusUnchanged}
@@ -525,7 +746,7 @@ export function GenieWorkspace({
           {latestTraces.length > 0 && (
             <div className="panel-card">
               <h3>
-                <span>Latest Tool Activity</span>
+                <span>What Genie did</span>
                 <span className="badge badge-neutral">{latestTraces.length}</span>
               </h3>
               <ToolActivityList traces={latestTraces} compact />

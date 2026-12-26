@@ -245,3 +245,79 @@ export async function streamChatMessage(params: {
 
   await consumeSSEStream(res.body, params.onEvent, params.signal);
 }
+
+// ---------------------------------------------------------------------------
+// Direct cart controls (the same server-side guardrails apply as for Genie)
+// ---------------------------------------------------------------------------
+
+export function updateCartItemQuantity(
+  token: string,
+  itemId: string,
+  quantity: number,
+): Promise<CartSnapshot> {
+  return apiRequest<CartSnapshot>(`/api/cart/items/${encodeURIComponent(itemId)}`, {
+    method: "PATCH",
+    token,
+    body: { quantity },
+  });
+}
+
+export function removeCartItem(token: string, itemId: string): Promise<CartSnapshot> {
+  return apiRequest<CartSnapshot>(`/api/cart/items/${encodeURIComponent(itemId)}`, {
+    method: "DELETE",
+    token,
+  });
+}
+
+export function clearCart(token: string): Promise<CartSnapshot> {
+  return apiRequest<CartSnapshot>("/api/cart", { method: "DELETE", token });
+}
+
+export interface SuggestionsResponse {
+  meal_period: string;
+  local_time: string;
+  weather: { city: string; temperature_c: number; condition: string; source: string } | null;
+  theme: string | null;
+  has_order_history: boolean;
+  favourite_cuisines: string[];
+  prompts: string[];
+}
+
+export function fetchSuggestions(token: string): Promise<SuggestionsResponse> {
+  return apiRequest<SuggestionsResponse>("/api/suggestions", { token });
+}
+
+/** G3: subscribe to live lifecycle pushes for one owned order (SSE over fetch). */
+export async function streamOrderEvents(params: {
+  token: string;
+  orderId: string;
+  onEvent: (event: ParsedSSEEvent) => void;
+  signal: AbortSignal;
+}): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetch(
+      `${API_BASE_URL}/api/orders/${encodeURIComponent(params.orderId)}/events`,
+      {
+        headers: {
+          Authorization: `Bearer ${params.token}`,
+          Accept: "text/event-stream",
+        },
+        signal: params.signal,
+      },
+    );
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    throw new APIError(0, "Live tracking connection failed.", "NETWORK_ERROR");
+  }
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  if (!res.body) return;
+  try {
+    await consumeSSEStream(res.body, params.onEvent, params.signal);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return;
+    throw err;
+  }
+}

@@ -218,6 +218,8 @@ export interface ChatMessage {
   created_at: string;
   isStreaming?: boolean;
   isClarification?: boolean;
+  /** Client-side note pushed by the live order-status stream (G3). */
+  isLiveUpdate?: boolean;
 }
 
 export interface ConversationSummary {

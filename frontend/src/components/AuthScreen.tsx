@@ -98,33 +98,34 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             <span className="brand-dot">T</span>
             <span>Twiggy Genie</span>
           </div>
-          <h1>Order food by talking naturally — safely and transparently.</h1>
+          <h1>Tell Genie what you&apos;re craving. It handles the rest.</h1>
           <p>
-            Genie searches restaurants, checks menus, respects your saved diet and
-            allergies, prepares an authoritative order preview, and waits for your
-            explicit confirmation before placing any order.
+            Ask in plain English or Hinglish, by typing or speaking. Genie finds
+            dishes from 120 restaurants across six cities, respects your diet and
+            allergies, shows you exactly what you&apos;ll pay, and never orders
+            without your go-ahead.
           </p>
           <ul className="auth-features">
             <li>
               <span>&#10003;</span>
-              <span>Backend-enforced diet, Jain, and allergen guardrails.</span>
+              <span>Diet, Jain and allergy rules checked on every item, not just suggested.</span>
             </li>
             <li>
               <span>&#10003;</span>
-              <span>Live MCP tool activity so every action is visible.</span>
+              <span>See every step Genie takes: searches, menus, cart changes.</span>
             </li>
             <li>
               <span>&#10003;</span>
-              <span>Single-use confirmation IDs and separate high-value (&gt; ₹2,000) approval.</span>
+              <span>Clear order preview first; orders over ₹2,000 need a second confirmation.</span>
             </li>
             <li>
               <span>&#10003;</span>
-              <span>Multi-turn conversations with real SSE event streaming.</span>
+              <span>Live order tracking from kitchen to doorstep.</span>
             </li>
           </ul>
         </div>
         <div style={{ fontSize: "0.8rem", opacity: 0.72 }}>
-          Powered by FastAPI, Official Python MCP SDK (Streamable HTTP), and Next.js.
+          Also available in ChatGPT, Claude, Gemini and any MCP-compatible assistant.
         </div>
       </section>
 
@@ -141,7 +142,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                 setError(null);
               }}
             >
-              Quick Demo
+              Guest
             </button>
             <button
               type="button"
@@ -309,7 +310,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               {loading
                 ? "Please wait..."
                 : mode === "demo"
-                  ? "Start Ordering with Demo Profile"
+                  ? "Start ordering as guest"
                   : mode === "login"
                     ? "Sign In"
                     : "Create Account"}
@@ -318,8 +319,8 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
           <p className="auth-note">
             {mode === "demo"
-              ? "Creates an isolated session user via POST /api/eval/token. Token stays in this browser tab only."
-              : "Bearer token is stored in tab-scoped sessionStorage and cleared on logout."}
+              ? "Guest sessions are private to this browser tab and expire after an hour. Create an account to keep your order history."
+              : "You stay signed in only in this browser tab. Signing out ends the session everywhere it was used."}
           </p>
         </div>
       </section>

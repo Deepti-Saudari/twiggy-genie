@@ -3,14 +3,14 @@ import { expect, test } from "@playwright/test";
 const BACKEND_URL = `http://127.0.0.1:${process.env.E2E_BACKEND_PORT || "8001"}`;
 
 test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
-  test("full journey: demo user -> profile -> search -> cart -> reject preview -> confirm order -> track -> logout", async ({
+  test("full journey: guest user -> profile -> search -> cart -> reject preview -> confirm order -> track -> logout", async ({
     page,
     request,
   }) => {
     // 1. Open the application.
     await page.goto("/");
     await expect(
-      page.getByRole("button", { name: "Start Ordering with Demo Profile" }),
+      page.getByRole("button", { name: "Start ordering as guest" }),
     ).toBeVisible();
 
     // 2. Create a demo user with Hyderabad, veg, dairy allergy, ₹500 budget.
@@ -19,7 +19,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     await page.selectOption("#auth-diet", "veg");
     await page.fill("#auth-budget", "500");
     await page.getByRole("button", { name: "Dairy" }).click();
-    await page.getByRole("button", { name: "Start Ordering with Demo Profile" }).click();
+    await page.getByRole("button", { name: "Start ordering as guest" }).click();
 
     // Verify workspace loads with saved profile badges and session token stored.
     await expect(page.getByRole("button", { name: /E2E Tester/i })).toBeVisible();
@@ -27,6 +27,15 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
       Boolean(window.sessionStorage.getItem("twiggy_genie_session_token")),
     );
     expect(tokenPresentBeforeLogout).toBe(true);
+    // Scope DB order checks to THIS user (other specs share the e2e database).
+    const sessionToken = await page.evaluate(() =>
+      window.sessionStorage.getItem("twiggy_genie_session_token"),
+    );
+    const me = await request.get(`${BACKEND_URL}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(me.ok()).toBe(true);
+    const userId = ((await me.json()) as { id: string }).id;
 
     // 3. Verify the user profile modal reflects backend-persisted settings.
     await page.getByRole("button", { name: /E2E Tester/i }).click();
@@ -87,7 +96,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     // 11. Reject the preview and verify NO order exists in the backend database.
     await previewCard.getByRole("button", { name: "Reject" }).click();
     await expect(page.getByText(/have NOT placed the order/i)).toBeVisible();
-    const afterReject = await request.get(`${BACKEND_URL}/__e2e/orders`);
+    const afterReject = await request.get(`${BACKEND_URL}/__e2e/orders?user_id=${userId}`);
     expect(afterReject.ok()).toBe(true);
     const afterRejectJson = (await afterReject.json()) as { count: number };
     expect(afterRejectJson.count).toBe(0);
@@ -104,7 +113,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     await expect(tracker.getByText("Placed", { exact: true }).first()).toBeVisible();
     await expect(tracker.getByText(/ORD-/)).toBeVisible();
 
-    const afterConfirm = await request.get(`${BACKEND_URL}/__e2e/orders`);
+    const afterConfirm = await request.get(`${BACKEND_URL}/__e2e/orders?user_id=${userId}`);
     expect(afterConfirm.ok()).toBe(true);
     const afterConfirmJson = (await afterConfirm.json()) as {
       count: number;
@@ -118,7 +127,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     await page.getByRole("button", { name: /E2E Tester/i }).click();
     await modal.getByRole("button", { name: "Log Out" }).click();
     await expect(
-      page.getByRole("button", { name: "Start Ordering with Demo Profile" }),
+      page.getByRole("button", { name: "Start ordering as guest" }),
     ).toBeVisible();
     const tokenPresentAfterLogout = await page.evaluate(() =>
       Boolean(window.sessionStorage.getItem("twiggy_genie_session_token")),
@@ -135,7 +144,7 @@ test.describe("Twiggy Genie — End-to-End Browser Ordering Flow", () => {
     await page.selectOption("#auth-diet", "nonveg");
     await page.fill("#auth-budget", "1000");
     await page.getByRole("button", { name: "Dairy" }).click();
-    await page.getByRole("button", { name: "Start Ordering with Demo Profile" }).click();
+    await page.getByRole("button", { name: "Start ordering as guest" }).click();
     await expect(page.locator(".profile-pill")).toBeVisible();
 
     const widths = [320, 360, 390, 430, 768, 1280];

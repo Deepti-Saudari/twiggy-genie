@@ -5,6 +5,8 @@ import { ORDER_STAGES, formatINR, type TrackedOrder } from "@/lib/types";
 
 interface OrderTrackerCardProps {
   order: TrackedOrder | null;
+  /** True while the G3 live status stream is connected. */
+  live?: boolean;
   busy: boolean;
   lastCheckedAt: string | null;
   statusUnchanged: boolean | null;
@@ -25,6 +27,7 @@ const CANCELLABLE_STATES = new Set(["PLACED", "ACCEPTED", "PREPARING"]);
 
 export function OrderTrackerCard({
   order,
+  live = false,
   busy,
   lastCheckedAt,
   statusUnchanged,
@@ -32,6 +35,7 @@ export function OrderTrackerCard({
   onAskGenie,
 }: OrderTrackerCardProps) {
   const [refreshRequested, setRefreshRequested] = useState(false);
+  const [confirmCancel, setConfirmCancel] = useState(false);
   const refreshLockRef = useRef(false);
 
   useEffect(() => {
@@ -43,6 +47,7 @@ export function OrderTrackerCard({
 
   useEffect(() => {
     setRefreshRequested(false);
+    setConfirmCancel(false);
     refreshLockRef.current = false;
   }, [order?.order_id]);
 
@@ -53,8 +58,8 @@ export function OrderTrackerCard({
           <span>Order Tracking</span>
         </h3>
         <div style={{ fontSize: "0.84rem", color: "var(--ink-muted)" }}>
-          No active order in this session yet. Once an order is placed or tracked
-          through Genie, its live backend lifecycle appears here.
+          No active order yet. When you place an order, its progress from the
+          kitchen to your door shows up here automatically.
         </div>
       </div>
     );
@@ -101,6 +106,11 @@ export function OrderTrackerCard({
         {formattedCheckedAt && (
           <div style={{ fontSize: "0.75rem", marginTop: 3 }}>
             Last updated: <strong>{formattedCheckedAt}</strong>
+          </div>
+        )}
+        {live && !isTerminal && (
+          <div className="live-indicator" role="status">
+            <span className="live-dot" aria-hidden="true" /> Live updates on
           </div>
         )}
       </div>
@@ -206,17 +216,38 @@ export function OrderTrackerCard({
         >
           {isRefreshing ? "Refreshing..." : "Refresh Status"}
         </button>
-        {canCancel && (
+        {canCancel && !confirmCancel && (
           <button
             type="button"
             className="btn btn-danger btn-sm"
             disabled={busy}
-            onClick={() => onAskGenie(`Cancel my order ${order.order_id}`)}
+            onClick={() => setConfirmCancel(true)}
           >
             Cancel Order
           </button>
         )}
       </div>
+      {canCancel && confirmCancel && (
+        <div className="alert alert-warn" role="alertdialog" aria-label="Confirm cancellation" style={{ marginTop: 10, marginBottom: 0 }}>
+          <div style={{ marginBottom: 8 }}>Cancel order {order.order_id}? This can&apos;t be undone.</div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-danger btn-sm"
+              disabled={busy}
+              onClick={() => {
+                setConfirmCancel(false);
+                onAskGenie(`Cancel my order ${order.order_id}`);
+              }}
+            >
+              Yes, cancel order
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmCancel(false)}>
+              Keep order
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

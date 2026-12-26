@@ -56,6 +56,12 @@ def main() -> int:
         os.environ["MCP_ENDPOINT_URL"] = f"{base_url}/mcp"
         os.environ["CORS_ORIGINS"] = "http://127.0.0.1:3000,http://localhost:3000"
         os.environ["LLM_PROVIDER"] = "none"
+        # Short simulated lifecycle so live-tracking (G3) pushes are observable in-browser.
+        os.environ.setdefault("ACCEPT_DELAY_SEC", "8")
+        os.environ.setdefault("PREP_START_SEC", "12")
+        os.environ.setdefault("DISPATCH_SEC", "16")
+        os.environ.setdefault("DELIVER_SEC", "20")
+        os.environ["WEATHER_ENABLED"] = "false"
 
         from backend.app.agent.mcp_bridge import DiscoveredMCPTool
         from backend.app.agent.providers import LLMMessage, LLMProvider, LLMResponse, LLMToolCall
@@ -89,9 +95,18 @@ def main() -> int:
                 tools: list[DiscoveredMCPTool],
             ) -> LLMResponse:
                 user_msgs = [m.content for m in messages if m.role == "user"]
-                if len(user_msgs) != self._state["last_user_count"]:
-                    self._state["last_user_count"] = len(user_msgs)
-                    self._state["stage"] = 0
+                # Stage = tool-call rounds already taken since the latest user message.
+                # Derived from this request's own messages, so state never leaks
+                # between conversations, users, or Playwright tests.
+                last_user_idx = max(
+                    (i for i, m in enumerate(messages) if m.role == "user"), default=-1
+                )
+                derived_stage = sum(
+                    1
+                    for m in messages[last_user_idx + 1 :]
+                    if m.role == "assistant" and m.tool_calls
+                )
+                self._state["stage"] = derived_stage
 
                 prev = _extract_last_tool_payload(messages, "preview_order")
                 if prev and isinstance(prev.get("confirmation_id"), str):
@@ -103,6 +118,21 @@ def main() -> int:
                 latest = (user_msgs[-1] if user_msgs else "").lower()
                 stage = self._state["stage"]
                 self._state["stage"] += 1
+
+                if latest.startswith("cancel my order"):
+                    import re as _re
+
+                    match = _re.search(r"(ORD-[A-Za-z0-9-]+)", user_msgs[-1])
+                    if stage == 0 and match:
+                        return LLMResponse(
+                            tool_calls=[
+                                LLMToolCall("e2e_cancel", "cancel_order", {"order_id": match.group(1), "reason": "Changed my mind"})
+                            ]
+                        )
+                    cancelled = _extract_last_tool_payload(messages, "cancel_order") or {}
+                    return LLMResponse(
+                        text=f"Order {cancelled.get('order_id', '')} is now {cancelled.get('status', 'unchanged')}."
+                    )
 
                 if "find" in latest or "search" in latest or "restaurant" in latest:
                     if stage == 0:

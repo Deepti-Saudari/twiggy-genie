@@ -994,3 +994,104 @@ button:disabled {
     font-size: 0.78rem;
   }
 }
+
+/* ---- Cart quantity controls ---- */
+.cart-line-side {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.qty-stepper {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface);
+}
+.qty-btn {
+  min-width: 32px;
+  min-height: 32px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 1rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+.qty-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+.qty-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.qty-value {
+  min-width: 24px;
+  text-align: center;
+  font-weight: 700;
+  font-size: 0.88rem;
+}
+
+/* ---- Voice & composer extras ---- */
+.btn-icon {
+  min-width: 44px;
+  padding-left: 10px;
+  padding-right: 10px;
+}
+.speak-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.speak-toggle input {
+  accent-color: var(--accent);
+}
+.context-line {
+  margin: -4px 0 12px;
+  font-size: 0.84rem;
+  color: var(--amber);
+  font-weight: 600;
+}
+
+/* ---- Live tracking ---- */
+.live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--green);
+}
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  animation: live-pulse 1.6s ease-in-out infinite;
+}
+@keyframes live-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-dot { animation: none; }
+}
+
+/* ---- Keyboard focus visibility ---- */
+.btn:focus-visible,
+.qty-btn:focus-visible,
+.chip:focus-visible,
+.starter-btn:focus-visible,
+.conv-item:focus-visible,
+.auth-tab:focus-visible,
+.profile-pill:focus-visible,
+.composer-input:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
