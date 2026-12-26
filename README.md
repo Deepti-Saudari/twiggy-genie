@@ -47,7 +47,7 @@ All browser actions go through `/api/*` — the frontend never calls `/mcp` dire
 | **G2 — Preference Memory** | Built | Favourite cuisines, restaurants and dishes and typical spend, taken only from the caller's own past orders; used in agent context and start-screen suggestions ("Reorder my usual …") |
 | **G3 — Live Order Tracking** | Built | `GET /api/orders/{id}/events` (owner-scoped SSE) pushes status changes into the tracker and the chat ("Live update") without clicks; `Refresh Status` is still available |
 | **Bonus — Hinglish** | Built | Agent understands and replies in Hinglish; the deterministic confirmation gate understands `haan, order kar do` / `nahi, abhi mat karo` |
-| **Bonus — Voice** | Built (browser) | Web Speech API dictation (`en-IN`) + optional read-aloud replies; the same confirmation gate applies. Needs Chrome or Edge |
+| **Bonus — Voice** | Built (browser) | Web Speech API dictation (`en-IN`, continuous) with a live transcript, Done/Cancel, and a 3 s silence timeout so pauses don't cut you off; confirmations are never auto-sent. Optional read-aloud replies; the same confirmation gate applies. Needs Chrome or Edge. Manual check: [docs/VOICE_MANUAL_TEST.md](docs/VOICE_MANUAL_TEST.md) |
 | **Bonus — Time / weather suggestions** | Partial | Meal-period suggestions live; Open-Meteo weather (no key) behind `WEATHER_ENABLED` with silent fallback |
 | **Bonus — Group ordering** | Not built | Shared-cart links need a new trust model (participant auth, per-participant guardrails); not attempted, to avoid regressions |
 

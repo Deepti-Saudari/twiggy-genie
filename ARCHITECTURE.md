@@ -389,7 +389,7 @@ Every protected endpoint requires `Authorization: Bearer <token>`. User identity
 - **Usage**: Gemini/Groq token counts are summed per turn and emitted in the SSE `done` event (`usage.input_tokens`/`output_tokens`/`llm_calls`).
 - **Live tracking (G3)**: `GET /api/orders/{id}/events` streams owner-scoped `status` events until a terminal state. The DB session is released between polls. The frontend appends "Live update" notes to the chat and updates the tracker without a click.
 - **Suggestions (bonus)**: `GET /api/suggestions` returns meal-period, weather and past-order prompts for the start screen.
-- **Voice (bonus)**: `frontend/src/lib/voice.ts` uses the browser Web Speech API for dictation (`en-IN`) and optional read-aloud. The transcript goes through the normal `/api/chat` path, so the same confirmation gate applies.
+- **Voice (bonus)**: `frontend/src/lib/voice.ts` uses the browser Web Speech API for dictation (`en-IN`) and optional read-aloud. `frontend/src/lib/voiceDictation.ts` runs recognition in continuous mode and decides when speech is complete: a configurable silence timeout (`NEXT_PUBLIC_VOICE_SILENCE_MS`, default 3 s), explicit Done/Cancel, transcript kept across browser recognition restarts, one submission per dictation, stale events ignored. A reply that looks like an order confirmation, or any dictation while a preview is pending, is never sent by the timeout and waits for Done. The transcript goes through the normal `/api/chat` path, so the same backend confirmation gate applies.
 
 ### 6.3 T11 Next.js + TypeScript Frontend (Implemented)
 - **Structure (`frontend/`):**

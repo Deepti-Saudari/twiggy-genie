@@ -76,6 +76,8 @@ export function describeRecognitionError(code: string): string {
       return "No microphone was found on this device.";
     case "network":
       return "Voice recognition needs a network connection. Please type your order instead.";
+    case "language-not-supported":
+      return "Voice input isn't available for this language in your browser. Please type your order instead.";
     default:
       return "Voice input stopped unexpectedly. Please try again or type your order.";
   }

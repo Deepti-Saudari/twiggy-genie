@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { installFakeSpeech, speech } from "./fakeSpeech";
 
 /**
  * Broad interaction coverage beyond the core ordering journey:
@@ -122,47 +123,17 @@ test("placed order streams live status into chat; cancel needs a second confirma
 });
 
 test("voice input sends a spoken order and replies can be read aloud", async ({ page }) => {
+  // Web Speech API mocked at the browser boundary (see fakeSpeech.ts); not a real-microphone test.
+  // Detailed dictation behaviour (pauses, Done, Cancel, errors) lives in voice-dictation.spec.ts.
   watchErrors(page);
-  await page.addInitScript(() => {
-    const w = window as unknown as Record<string, unknown>;
-    w.__spoken = [] as string[];
-    class FakeRecognition {
-      lang = "";
-      interimResults = false;
-      continuous = false;
-      maxAlternatives = 1;
-      onresult: ((e: unknown) => void) | null = null;
-      onerror: ((e: unknown) => void) | null = null;
-      onend: (() => void) | null = null;
-      start() {
-        setTimeout(() => {
-          const alt = { transcript: "Find vegetarian restaurants in Hyderabad" };
-          const result = Object.assign([alt], { isFinal: true });
-          this.onresult?.({ resultIndex: 0, results: [result] });
-          this.onend?.();
-        }, 150);
-      }
-      stop() {
-        this.onend?.();
-      }
-      abort() {}
-    }
-    w.webkitSpeechRecognition = FakeRecognition;
-    w.SpeechRecognition = FakeRecognition;
-    const synth = window.speechSynthesis;
-    if (synth) {
-      synth.speak = (u: SpeechSynthesisUtterance) => {
-        (w.__spoken as string[]).push(u.text);
-      };
-    }
-  });
+  await installFakeSpeech(page);
   await startGuest(page, "Voice Tester");
   await page.getByLabel("Read replies aloud").check();
   await page.getByRole("button", { name: "Speak your order" }).click();
+  await speech(page).final("Find vegetarian restaurants in Hyderabad");
+  await page.getByRole("button", { name: "Done speaking" }).click();
   await expect(page.getByText(/vegetarian restaurants in Hyderabad via MCP/i)).toBeVisible();
-  await expect
-    .poll(async () => page.evaluate(() => (window as unknown as { __spoken: string[] }).__spoken.join(" ")))
-    .toMatch(/vegetarian restaurants/i);
+  await expect.poll(async () => (await speech(page).spoken()).join(" ")).toMatch(/vegetarian restaurants/i);
 });
 
 test("contextual suggestions render and are clickable", async ({ page }) => {

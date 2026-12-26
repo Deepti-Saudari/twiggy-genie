@@ -1051,6 +1051,56 @@ button:disabled {
 .speak-toggle input {
   accent-color: var(--accent);
 }
+.dictation-panel {
+  margin-bottom: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--accent-soft);
+}
+.dictation-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+.dictation-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  margin-top: 4px;
+  border-radius: 50%;
+  background: var(--ink-muted);
+}
+.dictation-dot.is-live {
+  background: var(--red);
+  animation: live-pulse 1.6s ease-in-out infinite;
+}
+.dictation-transcript {
+  margin: 8px 0 10px;
+  min-height: 1.5em;
+  font-size: 0.98rem;
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.dictation-interim {
+  color: var(--ink-muted);
+  font-style: italic;
+}
+.dictation-placeholder {
+  color: var(--ink-muted);
+}
+.dictation-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+@media (prefers-reduced-motion: reduce) {
+  .dictation-dot.is-live { animation: none; }
+}
 .context-line {
   margin: -4px 0 12px;
   font-size: 0.84rem;

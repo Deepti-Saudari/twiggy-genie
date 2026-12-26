@@ -27,8 +27,15 @@ import {
   isSpeechSynthesisSupported,
   speak,
   stopSpeaking,
-  type RecognitionLike,
 } from "@/lib/voice";
+import {
+  VoiceDictationController,
+  defaultDictationOptions,
+  resolveSilenceMs,
+  type DictationEnd,
+  type DictationSnapshot,
+  type Scheduler,
+} from "@/lib/voiceDictation";
 import {
   applySSEEvent,
   createInitialTurnState,
@@ -77,6 +84,17 @@ const STATUS_LABELS: Record<string, string> = {
 
 const TERMINAL = new Set(["DELIVERED", "CANCELLED"]);
 
+/** Silence (ms) after the last recognised words before a dictation counts as complete. */
+const VOICE_SILENCE_MS = resolveSilenceMs(process.env.NEXT_PUBLIC_VOICE_SILENCE_MS);
+/** Speech-recognition locale. Will follow the user's language once language selection exists. */
+const VOICE_LANG = "en-IN";
+
+const browserScheduler: Scheduler = {
+  setTimeout: (fn, ms) => window.setTimeout(fn, ms),
+  clearTimeout: (handle) => window.clearTimeout(handle as number),
+  now: () => Date.now(),
+};
+
 export function GenieWorkspace({
   token,
   user,
@@ -99,15 +117,19 @@ export function GenieWorkspace({
   const [mobilePane, setMobilePane] = useState<"chat" | "side">("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [suggestions, setSuggestions] = useState<SuggestionsResponse | null>(null);
-  const [listening, setListening] = useState(false);
+  const [dictation, setDictation] = useState<DictationSnapshot | null>(null);
   const [voiceSupported, setVoiceSupported] = useState(false);
   const [ttsSupported, setTtsSupported] = useState(false);
   const [speakReplies, setSpeakReplies] = useState(false);
   const [liveTracking, setLiveTracking] = useState(false);
-  const recognitionRef = useRef<RecognitionLike | null>(null);
+  const dictationRef = useRef<VoiceDictationController | null>(null);
+  const preDictationInputRef = useRef("");
+  const orderPreviewRef = useRef<OrderPreviewPayload | null>(null);
+  orderPreviewRef.current = orderPreview;
   const speakRepliesRef = useRef(false);
   const trackedOrderRef = useRef<TrackedOrder | null>(null);
 
+  const sendMessageRef = useRef<(text: string) => Promise<void>>(async () => {});
   const abortRef = useRef<AbortController | null>(null);
   const sendingRef = useRef(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -197,51 +219,105 @@ export function GenieWorkspace({
 
   useEffect(() => {
     return () => {
-      recognitionRef.current?.abort();
+      // Unmount never sends a dictation.
+      dictationRef.current?.dispose();
+      dictationRef.current = null;
       stopSpeaking();
     };
   }, []);
 
-  function toggleListening() {
-    if (listening) {
-      recognitionRef.current?.stop();
+  const dictationActive = dictation !== null;
+
+  // Escape cancels an active dictation from anywhere on the page.
+  useEffect(() => {
+    if (!dictationActive) return;
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        dictationRef.current?.cancel();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [dictationActive]);
+
+  function handleDictationEnd(controller: VoiceDictationController, end: DictationEnd) {
+    if (dictationRef.current === controller) dictationRef.current = null;
+    setDictation(null);
+    const before = preDictationInputRef.current;
+    switch (end.reason) {
+      case "submitted":
+        // sendMessage cleared the composer; give back anything typed before dictating.
+        if (before.trim()) setInput(before);
+        return;
+      case "cancelled":
+      case "empty":
+        setInput(before);
+        return;
+      case "no_speech":
+        setInput(before);
+        setErrorBanner(describeRecognitionError("no-speech"));
+        return;
+      case "error":
+      case "restart_limit": {
+        // Never send on an error: hand back what was heard for review.
+        if (end.keptText) setInput([before.trim(), end.keptText].filter(Boolean).join(" "));
+        else setInput(before);
+        const reason =
+          end.reason === "error"
+            ? describeRecognitionError(end.errorCode ?? "")
+            : "Voice input kept stopping.";
+        setErrorBanner(
+          end.keptText
+            ? `${reason} I kept what I heard in the message box — check it and press Send.`
+            : reason,
+        );
+        return;
+      }
+    }
+  }
+
+  function startDictation() {
+    if (dictationRef.current?.active || isStreaming) return;
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      setErrorBanner("Voice input isn't supported in this browser. Please type your order, or use Chrome or Edge.");
       return;
     }
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) return;
-    const recognition = new Ctor();
-    recognition.lang = "en-IN";
-    recognition.interimResults = true;
-    recognition.continuous = false;
-    recognition.maxAlternatives = 1;
-    let finalText = "";
-    recognition.onresult = (event) => {
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        const result = event.results[i];
-        if (result.isFinal) finalText += result[0].transcript;
-        else interim += result[0].transcript;
-      }
-      setInput((finalText + interim).trim());
-    };
-    recognition.onerror = (event) => {
-      if (event.error !== "aborted") setErrorBanner(describeRecognitionError(event.error));
-    };
-    recognition.onend = () => {
-      setListening(false);
-      recognitionRef.current = null;
-      const spoken = finalText.trim();
-      if (spoken) void sendMessage(spoken);
-    };
-    recognitionRef.current = recognition;
+    preDictationInputRef.current = input;
+    const controller: VoiceDictationController = new VoiceDictationController(
+      () => new Ctor(),
+      browserScheduler,
+      defaultDictationOptions({ lang: VOICE_LANG, silenceMs: VOICE_SILENCE_MS }),
+      {
+        onChange: (snapshot) => {
+          if (dictationRef.current === controller) {
+            setDictation(snapshot.phase === "idle" ? null : snapshot);
+          }
+        },
+        onSubmit: (text) => {
+          if (sendingRef.current) {
+            // Genie is still replying (e.g. Confirm was pressed meanwhile): never drop
+            // the words, and never queue them to send later.
+            preDictationInputRef.current = [preDictationInputRef.current.trim(), text]
+              .filter(Boolean)
+              .join(" ");
+            setErrorBanner("Genie is still replying. I kept what you said in the message box — press Send when ready.");
+            return;
+          }
+          void sendMessageRef.current(text);
+        },
+        onEnd: (end) => handleDictationEnd(controller, end),
+        isPreviewPending: () => orderPreviewRef.current !== null,
+      },
+    );
+    dictationRef.current = controller;
     stopSpeaking();
     setErrorBanner(null);
-    setListening(true);
-    try {
-      recognition.start();
-    } catch {
-      setListening(false);
-      recognitionRef.current = null;
+    if (!controller.start()) {
+      dictationRef.current = null;
+      setDictation(null);
+      setErrorBanner("Couldn't start voice input. Please try again or type your order.");
     }
   }
 
@@ -440,14 +516,24 @@ export function GenieWorkspace({
     }
   }
 
+  sendMessageRef.current = sendMessage;
+
   function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
+    if (dictationRef.current?.active) {
+      dictationRef.current.done();
+      return;
+    }
     void sendMessage(input);
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
+      if (dictationRef.current?.active) {
+        dictationRef.current.done();
+        return;
+      }
       void sendMessage(input);
     }
   }
@@ -654,6 +740,59 @@ export function GenieWorkspace({
           </div>
 
           <div className="composer-wrap">
+            {dictation && (
+              <div className="dictation-panel" role="group" aria-label="Voice dictation">
+                <div className="dictation-status">
+                  <span
+                    className={`dictation-dot ${dictation.phase === "listening" ? "is-live" : ""}`}
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {dictation.phase === "listening"
+                      ? `Listening… I'll send after ${Math.round(VOICE_SILENCE_MS / 100) / 10} s of silence, or tap Done.`
+                      : dictation.phase === "finishing"
+                        ? "Sending…"
+                        : dictation.holdReason === "preview_pending"
+                          ? "An order preview is open, so nothing is sent automatically. Tap Done to send this, or Cancel."
+                          : "This sounds like a confirmation. Confirmations are never sent automatically — tap Done to send it, or Cancel."}
+                  </span>
+                </div>
+                <p className="dictation-transcript" aria-live="polite" data-testid="dictation-transcript">
+                  {dictation.finalText}
+                  {dictation.interimText && (
+                    <span className="dictation-interim">
+                      {dictation.finalText ? " " : ""}
+                      {dictation.interimText}
+                    </span>
+                  )}
+                  {!dictation.finalText && !dictation.interimText && (
+                    <span className="dictation-placeholder">Start speaking — pauses are fine.</span>
+                  )}
+                </p>
+                <div className="dictation-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => dictationRef.current?.done()}
+                    disabled={
+                      dictation.phase === "finishing" ||
+                      !(dictation.finalText || dictation.interimText)
+                    }
+                    aria-label="Done speaking"
+                  >
+                    Done
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => dictationRef.current?.cancel()}
+                    aria-label="Cancel voice input"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
             <form className="composer-form" onSubmit={handleFormSubmit}>
               <textarea
                 ref={inputRef}
@@ -663,27 +802,27 @@ export function GenieWorkspace({
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={
-                  listening
-                    ? "Listening… speak your order"
+                  dictationActive
+                    ? "Listening… your words appear above"
                     : "Ask Genie for food, edit your cart, or track an order…"
                 }
                 disabled={isStreaming}
+                readOnly={dictationActive}
                 aria-label="Message Genie"
               />
-              {voiceSupported && (
+              {voiceSupported && !dictationActive && (
                 <button
                   type="button"
-                  className={`btn btn-icon ${listening ? "btn-danger" : "btn-secondary"}`}
-                  onClick={toggleListening}
+                  className="btn btn-icon btn-secondary"
+                  onClick={startDictation}
                   disabled={isStreaming}
-                  aria-pressed={listening}
-                  aria-label={listening ? "Stop voice input" : "Speak your order"}
-                  title={listening ? "Stop listening" : "Speak your order (English or Hinglish)"}
+                  aria-label="Speak your order"
+                  title="Speak your order (English or Hinglish). Pauses are fine; tap Done when finished."
                 >
-                  {listening ? "■" : "🎤"}
+                  🎤
                 </button>
               )}
-              {isStreaming ? (
+              {dictationActive ? null : isStreaming ? (
                 <button
                   type="button"
                   className="btn btn-danger"
