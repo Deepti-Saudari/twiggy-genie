@@ -947,6 +947,12 @@ def main(argv: list[str] | None = None) -> int:
         default="evaluation/reports",
         help="Output directory for JSON and Markdown reports.",
     )
+    parser.add_argument(
+        "--suite",
+        choices=("scenarios", "original-intents", "all"),
+        default="scenarios",
+        help="Evaluation suite: 30 adversarial scenarios, all 40 original intents.json, or both.",
+    )
     args = parser.parse_args(argv)
 
     settings = get_settings()
@@ -956,13 +962,32 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        report = run_evaluation(
-            dataset_dir=dataset_dir,
-            provider_mode=args.provider,
-        )
-        json_path, md_path = write_reports(report, Path(args.out_dir))
-        print(format_terminal_summary(report, json_path, md_path))
-        return 0 if report.metrics.failed_scenarios == 0 and report.metrics.actual_guardrail_violations == 0 else 1
+        out_dir = Path(args.out_dir)
+        exit_code = 0
+        if args.suite in ("scenarios", "all"):
+            report = run_evaluation(
+                dataset_dir=dataset_dir,
+                provider_mode=args.provider,
+            )
+            json_path, md_path = write_reports(report, out_dir)
+            print(format_terminal_summary(report, json_path, md_path))
+            if report.metrics.failed_scenarios != 0 or report.metrics.actual_guardrail_violations != 0:
+                exit_code = 1
+
+        if args.suite in ("original-intents", "all"):
+            if args.provider != "mock":
+                print("Note: --suite original-intents uses deterministic mock mode only (no paid API calls).", file=sys.stderr)
+            from evaluation.original_intents import run_original_intents_evaluation
+
+            orig_report = run_original_intents_evaluation(dataset_dir=dataset_dir)
+            orig_json, orig_md = write_reports(
+                orig_report, out_dir, basename="original_intents_report_latest"
+            )
+            print(format_terminal_summary(orig_report, orig_json, orig_md))
+            if orig_report.metrics.failed_scenarios != 0 or orig_report.metrics.actual_guardrail_violations != 0:
+                exit_code = 1
+
+        return exit_code
     except Exception as exc:
         print(f"Evaluation failed: {exc}", file=sys.stderr)
         return 1
