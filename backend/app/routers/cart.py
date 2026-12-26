@@ -50,6 +50,8 @@ def add_item(
             dish_id=payload.dish_id,
             quantity=payload.quantity,
             replace_cart=payload.replace_cart,
+            mode=payload.mode,
+            replace_dish_id=payload.replace_dish_id,
             settings=get_settings(),
         )
     except CartNotFoundError as exc:

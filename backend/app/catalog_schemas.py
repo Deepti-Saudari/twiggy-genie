@@ -36,6 +36,20 @@ class AvailabilityStatus(BaseModel):
     checked_at_local: str
 
 
+class DishBriefResponse(BaseModel):
+    """Compact dish preview attached to restaurant search results."""
+
+    id: str
+    name: str
+    price: int
+    veg_type: str
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    prep_minutes: int
+    rating: float
+
+
 class RestaurantSummaryResponse(BaseModel):
     """Public restaurant representation returned in search results."""
 
@@ -51,6 +65,7 @@ class RestaurantSummaryResponse(BaseModel):
     delivery_eta: ETADetail
     has_veg_options: bool
     matching_dish_count: int | None = None
+    top_matching_dishes: list[DishBriefResponse] = []
 
 
 class RestaurantDetailResponse(BaseModel):

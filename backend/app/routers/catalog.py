@@ -93,8 +93,8 @@ def list_restaurants(
     veg_only: bool = Query(default=False),
     diet: str | None = Query(default=None),
     exclude_allergens: list[str] | None = Query(default=None),
-    price_band: int | None = Query(default=None, ge=1, le=3),
-    max_price_band: int | None = Query(default=None, ge=1, le=3),
+    price_band: int | None = Query(default=None, ge=1, le=4),
+    max_price_band: int | None = Query(default=None, ge=1, le=4),
     min_rating: float | None = Query(default=None, ge=0.0, le=5.0),
     is_open: bool | None = Query(default=None),
     min_eta_minutes: int | None = Query(default=None, ge=0),
@@ -103,14 +103,25 @@ def list_restaurants(
     delivery_lng: float | None = Query(default=None, ge=-180.0, le=180.0),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    dish_q: str | None = Query(default=None, max_length=120),
+    max_dish_price: int | None = Query(default=None, ge=1),
+    spice_min: int | None = Query(default=None, ge=0, le=5),
+    spice_max: int | None = Query(default=None, ge=0, le=5),
+    jain_only: bool = Query(default=False),
     current_user: User | None = Depends(get_optional_current_user),
     session: Session = Depends(get_db),
 ) -> RestaurantSearchResponse:
     """Search and filter restaurants with stable pagination and ETA breakdown."""
     _validate_range(min_eta_minutes, max_eta_minutes, "min_eta_minutes", "max_eta_minutes")
+    _validate_range(spice_min, spice_max, "spice_min", "spice_max")
     _validate_coord_pair(delivery_lat, delivery_lng)
 
     params = RestaurantSearchParams(
+        dish_q=dish_q.strip() if dish_q and dish_q.strip() else None,
+        max_dish_price=max_dish_price,
+        spice_min=spice_min,
+        spice_max=spice_max,
+        jain_only=jain_only,
         q=q.strip() if q and q.strip() else None,
         city=city.strip() if city and city.strip() else None,
         cuisine=cuisine.strip() if cuisine and cuisine.strip() else None,

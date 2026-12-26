@@ -19,6 +19,7 @@ from sqlalchemy import Select, exists, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.catalog_schemas import (
+    DishBriefResponse,
     AvailabilityStatus,
     DishDetailResponse,
     DishResponse,
@@ -71,6 +72,23 @@ class RestaurantSearchParams:
     delivery_lng: float | None = None
     limit: int = 20
     offset: int = 0
+    # Dish-level criteria: a restaurant matches only if at least one dish satisfies
+    # ALL of them (plus the caller's saved diet/allergen baseline).
+    dish_q: str | None = None
+    max_dish_price: int | None = None
+    spice_min: int | None = None
+    spice_max: int | None = None
+    jain_only: bool = False
+
+    @property
+    def has_explicit_dish_filters(self) -> bool:
+        return bool(
+            self.dish_q
+            or self.max_dish_price is not None
+            or self.spice_min is not None
+            or self.spice_max is not None
+            or self.jain_only
+        )
 
 
 @dataclass(frozen=True)
@@ -293,14 +311,37 @@ def _apply_restaurant_filters(
 
     if has_dish_criteria:
         dish_predicates = [Dish.restaurant_id == Restaurant.id]
-        dish_predicates.extend(_dish_diet_clauses(effective_diet))
-        if params.veg_only:
-            dish_predicates.append(Dish.veg_type == "veg")
-        if effective_allergens:
-            dish_predicates.append(_exclude_allergens_clause(effective_allergens))
+        dish_predicates.extend(_search_dish_predicates(params, effective_diet, effective_allergens))
         stmt = stmt.where(exists(select(1).where(*dish_predicates)))
 
     return stmt
+
+
+def _search_dish_predicates(
+    params: RestaurantSearchParams,
+    effective_diet: str | None,
+    effective_allergens: set[str],
+) -> list[Any]:
+    """Dish-level predicates shared by restaurant filtering, counts and previews."""
+    predicates: list[Any] = list(_dish_diet_clauses(effective_diet))
+    if params.veg_only:
+        predicates.append(Dish.veg_type == "veg")
+    if params.jain_only:
+        predicates.extend([Dish.veg_type == "veg", Dish.jain_friendly.is_(True)])
+    if effective_allergens:
+        predicates.append(_exclude_allergens_clause(effective_allergens))
+    if params.dish_q:
+        # Every keyword must appear (order-insensitive): "chicken biryani" matches
+        # "Hyderabadi Chicken Biryani".
+        for token in params.dish_q.split()[:6]:
+            predicates.append(_contains_ci(Dish.name, token))
+    if params.max_dish_price is not None:
+        predicates.append(Dish.price <= params.max_dish_price)
+    if params.spice_min is not None:
+        predicates.append(Dish.spice_level >= params.spice_min)
+    if params.spice_max is not None:
+        predicates.append(Dish.spice_level <= params.spice_max)
+    return predicates
 
 
 def _matching_dish_count_subquery(
@@ -309,11 +350,7 @@ def _matching_dish_count_subquery(
     effective_allergens: set[str],
 ):
     dish_predicates = [Dish.restaurant_id == Restaurant.id]
-    dish_predicates.extend(_dish_diet_clauses(effective_diet))
-    if params.veg_only:
-        dish_predicates.append(Dish.veg_type == "veg")
-    if effective_allergens:
-        dish_predicates.append(_exclude_allergens_clause(effective_allergens))
+    dish_predicates.extend(_search_dish_predicates(params, effective_diet, effective_allergens))
     return (
         select(func.count(Dish.id))
         .where(*dish_predicates)
@@ -322,7 +359,67 @@ def _matching_dish_count_subquery(
     )
 
 
+MAX_TOP_MATCHING_DISHES = 3
+
+
 def search_restaurants(
+    session: Session,
+    params: RestaurantSearchParams,
+    *,
+    settings: Settings,
+    user: User | None = None,
+    now: datetime | None = None,
+) -> RestaurantSearchResponse:
+    """Search restaurants; with dish-level filters, attach the best matching dishes.
+
+    The previews let an agent go from one search straight to an exact dish_id
+    without paging through every menu. Previews obey the same predicates
+    (including the caller's diet/allergen baseline) as the restaurant filter.
+    """
+    response = _search_restaurants_core(
+        session, params, settings=settings, user=user, now=now
+    )
+    if not params.has_explicit_dish_filters or not response.items:
+        return response
+
+    effective_allergens = set(
+        validate_allergen_codes(session, list(params.exclude_allergens))
+    ) | _user_allergens(user)
+    effective_diet = _effective_diet(params.diet, user)
+    page_ids = [item.id for item in response.items]
+    dish_stmt = (
+        select(Dish)
+        .options(selectinload(Dish.allergen_links))
+        .where(
+            Dish.restaurant_id.in_(page_ids),
+            *_search_dish_predicates(params, effective_diet, effective_allergens),
+        )
+        .order_by(Dish.restaurant_id, Dish.rating.desc(), Dish.price.asc(), Dish.id.asc())
+    )
+    by_restaurant: dict[str, list[DishBriefResponse]] = {}
+    for dish in session.scalars(dish_stmt).all():
+        bucket = by_restaurant.setdefault(dish.restaurant_id, [])
+        if len(bucket) >= MAX_TOP_MATCHING_DISHES:
+            continue
+        bucket.append(
+            DishBriefResponse(
+                id=dish.id,
+                name=dish.name,
+                price=dish.price,
+                veg_type=dish.veg_type,
+                jain_friendly=dish.jain_friendly,
+                spice_level=dish.spice_level,
+                allergens=sorted(link.allergen_code for link in dish.allergen_links),
+                prep_minutes=dish.prep_minutes,
+                rating=dish.rating,
+            )
+        )
+    for item in response.items:
+        item.top_matching_dishes = by_restaurant.get(item.id, [])
+    return response
+
+
+def _search_restaurants_core(
     session: Session,
     params: RestaurantSearchParams,
     *,
@@ -334,7 +431,12 @@ def search_restaurants(
     validated_extra = validate_allergen_codes(session, list(params.exclude_allergens))
     effective_allergens = set(validated_extra) | _user_allergens(user)
     effective_diet = _effective_diet(params.diet, user)
-    has_dish_criteria = bool(params.veg_only or effective_diet or effective_allergens)
+    has_dish_criteria = bool(
+        params.veg_only
+        or effective_diet
+        or effective_allergens
+        or params.has_explicit_dish_filters
+    )
 
     min_prep_sq = (
         select(func.min(Dish.prep_minutes))

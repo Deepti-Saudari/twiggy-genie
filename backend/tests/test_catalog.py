@@ -194,7 +194,10 @@ def test_restaurant_search_eta_range_and_no_results(seeded_env):
 
 def test_restaurant_search_invalid_params_and_profile_safety_baseline(seeded_env):
     client, _ = seeded_env
-    assert client.get("/api/restaurants?price_band=4").status_code == 422
+    # Official dataset README defines price_band 1..4: 4 is valid (no rows seeded), 5 is not.
+    band4 = client.get("/api/restaurants?price_band=4")
+    assert band4.status_code == 200 and band4.json()["total"] == 0
+    assert client.get("/api/restaurants?price_band=5").status_code == 422
     assert client.get("/api/restaurants?price_band=0").status_code == 422
     assert client.get("/api/restaurants?min_rating=5.5").status_code == 422
     assert client.get("/api/restaurants?min_eta_minutes=40&max_eta_minutes=20").status_code == 422
@@ -440,3 +443,71 @@ def test_opening_hours_overnight_timezone_and_closed_rules():
     assert st_bad.within_open_hours is None
     assert st_bad.is_orderable_now is False
     assert st_bad.status_reason == "INVALID_OPEN_HOURS"
+
+
+# ---------------------------------------------------------------------------
+# Dish-level restaurant search (dish_q / max_dish_price / spice / jain_only)
+# ---------------------------------------------------------------------------
+
+
+def test_dish_level_search_respects_profile_allergens(seeded_env):
+    client, _ = seeded_env
+    allergic = _create_eval_headers(client, diet="nonveg", allergens=["shellfish"], city="Chennai")
+    res = client.get("/api/restaurants", params={"city": "Chennai", "dish_q": "prawn"}, headers=allergic)
+    assert res.status_code == 200
+    assert res.json()["total"] == 0  # every prawn dish carries shellfish
+
+    plain = _create_eval_headers(client, diet="nonveg", allergens=[], city="Chennai")
+    res = client.get("/api/restaurants", params={"city": "Chennai", "dish_q": "prawn"}, headers=plain)
+    body = res.json()
+    assert body["total"] >= 1
+    for item in body["items"]:
+        assert 1 <= len(item["top_matching_dishes"]) <= 3
+        for dish in item["top_matching_dishes"]:
+            assert "prawn" in dish["name"].lower()
+
+
+def test_dish_level_search_price_spice_and_diet_constraints(seeded_env):
+    client, _ = seeded_env
+    headers = _create_eval_headers(client, diet="veg", allergens=["peanut"], city="Bengaluru")
+    res = client.get(
+        "/api/restaurants",
+        params={"city": "Bengaluru", "spice_min": 3, "max_dish_price": 300, "max_eta_minutes": 30},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["total"] >= 1
+    for item in body["items"]:
+        assert item["delivery_eta"]["total_eta_minutes"] <= 30
+        assert item["top_matching_dishes"]
+        for dish in item["top_matching_dishes"]:
+            assert dish["price"] <= 300
+            assert dish["spice_level"] >= 3
+            assert dish["veg_type"] == "veg"
+            assert "peanut" not in dish["allergens"]
+
+
+def test_dish_keyword_tokens_match_in_any_order(seeded_env):
+    client, _ = seeded_env
+    headers = _create_eval_headers(client, diet="nonveg", city="Hyderabad")
+    res = client.get("/api/restaurants", params={"dish_q": "biryani chicken"}, headers=headers)
+    names = {d["name"] for i in res.json()["items"] for d in i["top_matching_dishes"]}
+    assert names and all("chicken" in n.lower() and "biryani" in n.lower() for n in names)
+
+
+def test_jain_only_dish_search_and_invalid_spice_range(seeded_env):
+    client, _ = seeded_env
+    res = client.get("/api/restaurants", params={"jain_only": True, "city": "Mumbai"})
+    assert res.status_code == 200
+    for item in res.json()["items"]:
+        for dish in item["top_matching_dishes"]:
+            assert dish["jain_friendly"] is True and dish["veg_type"] == "veg"
+    assert client.get("/api/restaurants", params={"spice_min": 4, "spice_max": 2}).status_code == 422
+    assert client.get("/api/restaurants", params={"max_price_band": 4}).status_code == 200
+
+
+def test_search_without_dish_filters_has_no_previews(seeded_env):
+    client, _ = seeded_env
+    res = client.get("/api/restaurants", params={"city": "Pune", "limit": 3})
+    assert all(item["top_matching_dishes"] == [] for item in res.json()["items"])

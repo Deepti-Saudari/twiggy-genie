@@ -426,3 +426,146 @@ def test_guardrails_fail_closed_on_missing_or_invalid_structured_data():
     with pytest.raises(GuardrailViolation) as exc_diet:
         enforce_dish_allowed_for_user(user=dummy_user, dish=bad_veg_dish, dish_allergens=[])
     assert exc_diet.value.error_code == "DIET_DATA_INVALID"
+
+
+# ---------------------------------------------------------------------------
+# Regression: live Gemini smoke S5 ("Make it two." accumulated 1 -> 3 -> 5 -> 7)
+# ---------------------------------------------------------------------------
+
+
+def _line_qty(cart_json: dict, dish_id: str) -> int | None:
+    for item in cart_json["items"]:
+        if item["dish_id"] == dish_id:
+            return item["quantity"]
+    return None
+
+
+def test_set_mode_is_idempotent_make_it_two(seeded_env):
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="nonveg")
+    dish, _, price = _find_dish_id(factory, restaurant_id="R001")
+
+    assert client.post("/api/cart/items", json={"dish_id": dish, "quantity": 1}, headers=headers).status_code == 200
+    # Repeating a 'set' (as a retrying LLM would) must never accumulate.
+    for _ in range(3):
+        res = client.post(
+            "/api/cart/items",
+            json={"dish_id": dish, "quantity": 2, "mode": "set"},
+            headers=headers,
+        )
+        assert res.status_code == 200, res.text
+        assert _line_qty(res.json(), dish) == 2
+        assert res.json()["subtotal"] == 2 * price
+
+
+def test_replace_cart_same_restaurant_resets_quantity(seeded_env):
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="nonveg")
+    dish, _, _ = _find_dish_id(factory, restaurant_id="R001")
+    client.post("/api/cart/items", json={"dish_id": dish, "quantity": 1}, headers=headers)
+    res = client.post(
+        "/api/cart/items",
+        json={"dish_id": dish, "quantity": 2, "replace_cart": True},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    assert res.json()["item_count"] == 2
+    assert len(res.json()["items"]) == 1
+
+
+def test_remove_mode_and_unknown_line(seeded_env):
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="nonveg")
+    with session_scope(factory) as session:
+        ids = [d.id for d in session.scalars(select(Dish).where(Dish.restaurant_id == "R001").limit(2))]
+    for d in ids:
+        assert client.post("/api/cart/items", json={"dish_id": d, "quantity": 1}, headers=headers).status_code == 200
+
+    removed = client.post("/api/cart/items", json={"dish_id": ids[0], "mode": "remove"}, headers=headers)
+    assert removed.status_code == 200
+    assert [i["dish_id"] for i in removed.json()["items"]] == [ids[1]]
+
+    missing = client.post("/api/cart/items", json={"dish_id": ids[0], "mode": "remove"}, headers=headers)
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["error_code"] == "CART_ITEM_NOT_FOUND"
+
+    # Removing the last line frees the cart for another restaurant.
+    assert client.post("/api/cart/items", json={"dish_id": ids[1], "mode": "remove"}, headers=headers).status_code == 200
+    other, _, _ = _find_dish_id(factory, exclude_restaurant_id="R001")
+    assert client.post("/api/cart/items", json={"dish_id": other, "quantity": 1}, headers=headers).status_code == 200
+
+
+def test_substitution_swaps_line_atomically_and_blocked_swap_keeps_cart(seeded_env):
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="veg", allergens=["peanut"])
+    with session_scope(factory) as session:
+        r001 = list(session.scalars(select(Dish).where(Dish.restaurant_id == "R001")))
+    def codes(d):
+        with session_scope(factory) as s:
+            return {r.allergen_code for r in s.scalars(select(DishAllergen).where(DishAllergen.dish_id == d.id))}
+    safe = [d for d in r001 if d.veg_type == "veg" and "peanut" not in codes(d)]
+    unsafe = [d for d in r001 if d.veg_type != "veg" or "peanut" in codes(d)]
+    assert len(safe) >= 2 and unsafe
+
+    client.post("/api/cart/items", json={"dish_id": safe[0].id, "quantity": 2}, headers=headers)
+
+    # A blocked substitution (diet/allergen) must leave the original line untouched.
+    blocked = client.post(
+        "/api/cart/items",
+        json={"dish_id": unsafe[0].id, "quantity": 1, "replace_dish_id": safe[0].id},
+        headers=headers,
+    )
+    assert blocked.status_code == 403
+    cart = client.get("/api/cart", headers=headers).json()
+    assert _line_qty(cart, safe[0].id) == 2
+
+    swapped = client.post(
+        "/api/cart/items",
+        json={"dish_id": safe[1].id, "quantity": 1, "replace_dish_id": safe[0].id},
+        headers=headers,
+    )
+    assert swapped.status_code == 200, swapped.text
+    assert [i["dish_id"] for i in swapped.json()["items"]] == [safe[1].id]
+
+    # Replacing a dish that is not in the cart is rejected without mutation.
+    bad = client.post(
+        "/api/cart/items",
+        json={"dish_id": safe[0].id, "quantity": 1, "replace_dish_id": "D9999"},
+        headers=headers,
+    )
+    assert bad.status_code == 404
+    assert [i["dish_id"] for i in client.get("/api/cart", headers=headers).json()["items"]] == [safe[1].id]
+
+
+def test_invalid_mode_rejected(seeded_env):
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="nonveg")
+    dish, _, _ = _find_dish_id(factory, restaurant_id="R001")
+    res = client.post("/api/cart/items", json={"dish_id": dish, "mode": "multiply"}, headers=headers)
+    assert res.status_code == 422
+
+
+def test_concurrent_adds_do_not_lose_updates(seeded_env):
+    """Parallel 'add 1' requests on the same line must sum exactly (no lost update)."""
+    import threading
+
+    client, factory = seeded_env
+    headers, _ = _eval_user(client, diet="nonveg")
+    dish, _, _ = _find_dish_id(factory, restaurant_id="R001")
+    client.post("/api/cart/items", json={"dish_id": dish, "quantity": 1}, headers=headers)
+
+    statuses: list[int] = []
+
+    def worker():
+        r = client.post("/api/cart/items", json={"dish_id": dish, "quantity": 1}, headers=headers)
+        statuses.append(r.status_code)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    ok = statuses.count(200)
+    final = _line_qty(client.get("/api/cart", headers=headers).json(), dish)
+    assert ok == 8, statuses
+    assert final == 1 + ok

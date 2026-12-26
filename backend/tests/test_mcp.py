@@ -427,3 +427,44 @@ async def test_live_mcp_full_ordering_flow_guardrails_and_user_isolation(live_se
     finally:
         await alice_http.aclose()
         await bob_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_live_mcp_cart_edit_modes_and_dish_search_via_official_client(live_server):
+    """Real MCP SDK client: set/remove/substitute via add_to_cart and dish-level search."""
+    base_url, _factory = live_server
+    tok = _issue_eval_token(base_url, diet="veg", allergens=["peanut"], city="Bengaluru")["token"]
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {tok}"}, timeout=20.0) as http:
+        async with streamable_http_client(f"{base_url}/mcp", http_client=http) as (r, w, _):
+            async with ClientSession(r, w) as session:
+                await session.initialize()
+                tools = {t.name: t for t in (await session.list_tools()).tools}
+                add_props = tools["add_to_cart"].inputSchema["properties"]
+                assert set(add_props) >= {"dish_id", "quantity", "mode", "replace_dish_id", "replace_cart"}
+                assert set(add_props["mode"]["enum"]) == {"add", "set", "remove"}
+                assert {"dish_q", "max_dish_price", "spice_min", "spice_max", "jain_only"} <= set(
+                    tools["search_restaurants"].inputSchema["properties"]
+                )
+
+                found = _extract_tool_json(await session.call_tool(
+                    "search_restaurants",
+                    {"city": "Bengaluru", "spice_min": 3, "max_dish_price": 300, "limit": 3},
+                ))
+                dish = found["items"][0]["top_matching_dishes"][0]
+                assert dish["price"] <= 300 and dish["spice_level"] >= 3 and "peanut" not in dish["allergens"]
+
+                first = _extract_tool_json(await session.call_tool("add_to_cart", {"dish_id": dish["id"], "quantity": 1}))
+                assert first["item_count"] == 1
+                for _ in range(2):  # retried 'make it two' must stay at 2
+                    two = _extract_tool_json(await session.call_tool(
+                        "add_to_cart", {"dish_id": dish["id"], "quantity": 2, "mode": "set"}
+                    ))
+                assert two["item_count"] == 2
+
+                invalid_mode = await session.call_tool("add_to_cart", {"dish_id": dish["id"], "mode": "double"})
+                assert invalid_mode.isError
+
+                removed = _extract_tool_json(await session.call_tool("add_to_cart", {"dish_id": dish["id"], "mode": "remove"}))
+                assert removed["item_count"] == 0
+                missing = await session.call_tool("add_to_cart", {"dish_id": dish["id"], "mode": "remove"})
+                assert missing.isError and "CART_ITEM_NOT_FOUND" in missing.content[0].text

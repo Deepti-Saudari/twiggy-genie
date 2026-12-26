@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -22,6 +23,18 @@ class AddCartItemRequest(BaseModel):
     dish_id: str = Field(min_length=1, max_length=20)
     quantity: int = Field(default=1, ge=1, le=MAX_CART_ITEM_QUANTITY)
     replace_cart: bool = False
+    mode: Literal["add", "set", "remove"] = "add"
+    replace_dish_id: str | None = Field(default=None, min_length=1, max_length=20)
+
+    @field_validator("replace_dish_id")
+    @classmethod
+    def check_replace_dish_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("replace_dish_id must not be blank.")
+        return cleaned
 
     @field_validator("dish_id")
     @classmethod

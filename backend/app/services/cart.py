@@ -11,7 +11,8 @@ import json
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from backend.app.cart_schemas import (
@@ -174,6 +175,99 @@ def get_cart(
     return _serialize_cart(cart, settings=settings, now=now)
 
 
+CART_MUTATION_MODES = ("add", "set", "remove")
+
+
+def _lock_user_cart_row(session: Session, user_id: str) -> None:
+    """Serialize concurrent cart mutations for one user.
+
+    On PostgreSQL this issues ``SELECT ... FOR UPDATE`` on the user's single cart
+    row so two simultaneous requests cannot both read the same quantity and
+    overwrite each other. SQLite ignores the clause (its writer lock already
+    serializes transactions).
+    """
+    session.execute(
+        select(Cart.id).where(Cart.user_id == user_id).with_for_update()
+    )
+
+
+def _get_or_create_locked_cart(session: Session, user_id: str) -> Cart:
+    _lock_user_cart_row(session, user_id)
+    cart = _load_user_cart(session, user_id)
+    if cart is not None:
+        return cart
+    cart = Cart(user_id=user_id, restaurant_id=None)
+    session.add(cart)
+    try:
+        session.flush()
+    except IntegrityError:
+        # A concurrent request created the cart first; reuse it under lock.
+        session.rollback()
+        _lock_user_cart_row(session, user_id)
+        cart = _load_user_cart(session, user_id)
+        if cart is None:  # pragma: no cover - defensive
+            raise
+    return cart
+
+
+def _quantity_limit_error(dish: Dish, quantity: int, current: int | None) -> GuardrailViolation:
+    return GuardrailViolation(
+        error_code="QUANTITY_LIMIT_EXCEEDED",
+        message=(
+            f"Adding {quantity} would exceed the maximum quantity of "
+            f"{MAX_CART_ITEM_QUANTITY} for '{dish.name}'."
+        ),
+        http_status=422,
+        details={
+            "dish_id": dish.id,
+            "current_quantity": current,
+            "max_quantity": MAX_CART_ITEM_QUANTITY,
+        },
+    )
+
+
+def _upsert_line_quantity(
+    session: Session,
+    *,
+    cart_id: str,
+    dish: Dish,
+    quantity: int,
+    mode: str,
+) -> None:
+    """Atomically add to / set a cart line using a single conditional SQL UPDATE.
+
+    ``quantity = quantity + :n`` is evaluated by the database, so concurrent
+    increments can never overwrite each other (no read-modify-write race), and
+    the ``<= MAX`` predicate keeps the cap atomic as well.
+    """
+    line_filter = (CartItem.cart_id == cart_id, CartItem.dish_id == dish.id)
+    for _attempt in range(3):
+        if mode == "set":
+            stmt = update(CartItem).where(*line_filter).values(quantity=quantity)
+        else:
+            stmt = (
+                update(CartItem)
+                .where(*line_filter, CartItem.quantity + quantity <= MAX_CART_ITEM_QUANTITY)
+                .values(quantity=CartItem.quantity + quantity)
+            )
+        result = session.execute(stmt.execution_options(synchronize_session=False))
+        if result.rowcount:
+            return
+        current = session.scalar(select(CartItem.quantity).where(*line_filter))
+        if current is not None:
+            session.rollback()
+            raise _quantity_limit_error(dish, quantity, current)
+        try:
+            with session.begin_nested():
+                session.add(CartItem(cart_id=cart_id, dish_id=dish.id, quantity=quantity))
+            return
+        except IntegrityError:
+            # Another request inserted the same line concurrently; retry as UPDATE.
+            continue
+    session.rollback()  # pragma: no cover - defensive
+    raise _quantity_limit_error(dish, quantity, None)
+
+
 def add_cart_item(
     session: Session,
     user: User,
@@ -183,8 +277,30 @@ def add_cart_item(
     replace_cart: bool,
     settings: Settings,
     now: datetime | None = None,
+    mode: str = "add",
+    replace_dish_id: str | None = None,
 ) -> CartResponse:
-    """Validate guardrails and atomically add or consolidate a dish in the user's cart."""
+    """Validate guardrails and atomically mutate the user's cart.
+
+    Modes:
+    - ``add`` (default): add ``quantity`` to the dish's existing line (or create it).
+    - ``set``: set the dish's line to exactly ``quantity`` ("make it two").
+    - ``remove``: delete the dish's line ("remove the raita"); no guardrails needed.
+
+    ``replace_dish_id`` atomically swaps out that existing line for ``dish_id``
+    (substitution). ``replace_cart=True`` empties the whole cart first (also
+    required to switch restaurants). Guardrails always run BEFORE any mutation,
+    so a blocked request never alters the cart.
+    """
+    if mode not in CART_MUTATION_MODES:
+        raise GuardrailViolation(
+            error_code="INVALID_MODE",
+            message="mode must be one of: add, set, remove.",
+            http_status=422,
+        )
+    if mode == "remove":
+        return _remove_dish_line(session, user, dish_id=dish_id, settings=settings, now=now)
+
     if quantity < 1 or quantity > MAX_CART_ITEM_QUANTITY:
         raise GuardrailViolation(
             error_code="INVALID_QUANTITY",
@@ -192,6 +308,9 @@ def add_cart_item(
             http_status=422,
             details={"max_quantity": MAX_CART_ITEM_QUANTITY},
         )
+    if replace_dish_id is not None and replace_dish_id == dish_id:
+        replace_dish_id = None  # Swapping a dish for itself is a plain set.
+        mode = "set"
 
     dish = _load_dish_with_context(session, dish_id)
     restaurant: Restaurant = dish.restaurant
@@ -217,77 +336,68 @@ def add_cart_item(
         session.commit()
         raise
 
-    cart = _load_user_cart(session, user.id)
-    if cart is None:
-        cart = Cart(user_id=user.id, restaurant_id=restaurant.id)
-        session.add(cart)
-        session.flush()
-    else:
-        has_existing_items = bool(cart.items)
-        if (
-            has_existing_items
-            and cart.restaurant_id is not None
-            and cart.restaurant_id != restaurant.id
-        ):
-            if not replace_cart:
-                _record_cart_audit(
-                    session,
-                    user_id=user.id,
-                    action="cart.add",
-                    outcome="block",
-                    reason="RESTAURANT_CONFLICT",
-                    metadata={
-                        "cart_restaurant_id": cart.restaurant_id,
-                        "dish_restaurant_id": restaurant.id,
-                        "dish_id": dish.id,
-                    },
-                )
-                session.commit()
-                raise GuardrailViolation(
-                    error_code="RESTAURANT_CONFLICT",
-                    message=(
-                        "Your cart already contains items from another restaurant. "
-                        "Clear your cart or pass replace_cart=true to switch restaurants."
-                    ),
-                    http_status=409,
-                    details={
-                        "current_restaurant_id": cart.restaurant_id,
-                        "requested_restaurant_id": restaurant.id,
-                    },
-                )
-            # Clear previous restaurant items inside the same atomic transaction.
-            session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
-            session.flush()
-            cart.restaurant_id = restaurant.id
-        elif not has_existing_items:
-            cart.restaurant_id = restaurant.id
+    cart = _get_or_create_locked_cart(session, user.id)
 
-    existing_item = session.scalar(
-        select(CartItem).where(
-            CartItem.cart_id == cart.id,
-            CartItem.dish_id == dish.id,
+    # Substitution: the line being replaced must exist in the caller's cart.
+    replaced_line: CartItem | None = None
+    if replace_dish_id is not None:
+        replaced_line = next(
+            (row for row in cart.items if row.dish_id == replace_dish_id), None
         )
-    )
-    if existing_item is not None:
-        new_quantity = existing_item.quantity + quantity
-        if new_quantity > MAX_CART_ITEM_QUANTITY:
+        if replaced_line is None:
             session.rollback()
             raise GuardrailViolation(
-                error_code="QUANTITY_LIMIT_EXCEEDED",
-                message=(
-                    f"Adding {quantity} would exceed the maximum quantity of "
-                    f"{MAX_CART_ITEM_QUANTITY} for '{dish.name}'."
-                ),
-                http_status=422,
-                details={
-                    "dish_id": dish.id,
-                    "current_quantity": existing_item.quantity,
-                    "max_quantity": MAX_CART_ITEM_QUANTITY,
-                },
+                error_code="CART_ITEM_NOT_FOUND",
+                message=f"Dish {replace_dish_id!r} is not in your cart, so it cannot be replaced.",
+                http_status=404,
+                details={"replace_dish_id": replace_dish_id},
             )
-        existing_item.quantity = new_quantity
-    else:
-        session.add(CartItem(cart_id=cart.id, dish_id=dish.id, quantity=quantity))
+
+    remaining_lines = [
+        row
+        for row in cart.items
+        if not replace_cart and (replaced_line is None or row.id != replaced_line.id)
+    ]
+    if (
+        remaining_lines
+        and cart.restaurant_id is not None
+        and cart.restaurant_id != restaurant.id
+    ):
+        _record_cart_audit(
+            session,
+            user_id=user.id,
+            action="cart.add",
+            outcome="block",
+            reason="RESTAURANT_CONFLICT",
+            metadata={
+                "cart_restaurant_id": cart.restaurant_id,
+                "dish_restaurant_id": restaurant.id,
+                "dish_id": dish.id,
+            },
+        )
+        session.commit()
+        raise GuardrailViolation(
+            error_code="RESTAURANT_CONFLICT",
+            message=(
+                "Your cart already contains items from another restaurant. "
+                "Clear your cart or pass replace_cart=true to switch restaurants."
+            ),
+            http_status=409,
+            details={
+                "current_restaurant_id": cart.restaurant_id,
+                "requested_restaurant_id": restaurant.id,
+            },
+        )
+
+    if replace_cart:
+        session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
+        session.flush()
+    elif replaced_line is not None:
+        session.execute(delete(CartItem).where(CartItem.id == replaced_line.id))
+        session.flush()
+    cart.restaurant_id = restaurant.id
+
+    _upsert_line_quantity(session, cart_id=cart.id, dish=dish, quantity=quantity, mode=mode)
 
     _record_cart_audit(
         session,
@@ -297,8 +407,48 @@ def add_cart_item(
         metadata={
             "dish_id": dish.id,
             "restaurant_id": restaurant.id,
-            "quantity_added": quantity,
+            "mode": mode,
+            "quantity": quantity,
+            "replace_cart": replace_cart,
+            "replaced_dish_id": replace_dish_id,
         },
+    )
+    session.commit()
+    refreshed = _load_user_cart(session, user.id)
+    return _serialize_cart(refreshed, settings=settings, now=now)
+
+
+def _remove_dish_line(
+    session: Session,
+    user: User,
+    *,
+    dish_id: str,
+    settings: Settings,
+    now: datetime | None = None,
+) -> CartResponse:
+    _lock_user_cart_row(session, user.id)
+    cart = _load_user_cart(session, user.id)
+    line = None
+    if cart is not None:
+        line = next((row for row in cart.items if row.dish_id == dish_id), None)
+    if cart is None or line is None:
+        session.rollback()
+        raise GuardrailViolation(
+            error_code="CART_ITEM_NOT_FOUND",
+            message=f"Dish {dish_id!r} is not in your cart.",
+            http_status=404,
+            details={"dish_id": dish_id},
+        )
+    remaining = len(cart.items) - 1
+    session.execute(delete(CartItem).where(CartItem.id == line.id))
+    if remaining == 0:
+        cart.restaurant_id = None
+    _record_cart_audit(
+        session,
+        user_id=user.id,
+        action="cart.remove",
+        outcome="allow",
+        metadata={"dish_id": dish_id},
     )
     session.commit()
     refreshed = _load_user_cart(session, user.id)
@@ -323,6 +473,7 @@ def update_cart_item(
             details={"max_quantity": MAX_CART_ITEM_QUANTITY},
         )
 
+    _lock_user_cart_row(session, user.id)
     cart = _load_user_cart(session, user.id)
     if cart is None:
         raise CartNotFoundError(f"Cart item {item_id!r} not found.")
@@ -377,6 +528,7 @@ def remove_cart_item(
     now: datetime | None = None,
 ) -> CartResponse:
     """Remove a single item from the authenticated user's cart."""
+    _lock_user_cart_row(session, user.id)
     cart = _load_user_cart(session, user.id)
     if cart is None:
         raise CartNotFoundError(f"Cart item {item_id!r} not found.")
