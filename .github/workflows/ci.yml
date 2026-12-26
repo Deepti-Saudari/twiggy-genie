@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+        env:
+          NEXT_PUBLIC_API_BASE_URL: https://twiggy-genie-api-p3ty.onrender.com
+
+  backend:
+    # The full pytest suite seeds the official dataset, which is not redistributed in
+    # this repository (no license in twiggy_genie_v1/README.md). CI verifies that every
+    # backend, MCP and evaluation module installs, compiles and imports, and that the
+    # MCP server exposes exactly the 8 contract tools. Run `pytest` locally with the dataset.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m compileall -q backend mcp_server evaluation scripts
+      - name: Import app and check MCP tool contract
+        env:
+          DATABASE_URL: sqlite:///./ci.db
+        run: |
+          python - <<'PY'
+          import asyncio
+          from backend.app.main import app  # noqa: F401  (import must succeed)
+          from mcp_server.client import BackendAPIClient
+          from mcp_server.server import create_mcp_server
+          mcp = create_mcp_server(BackendAPIClient("http://127.0.0.1:8000"))
+          names = [t.name for t in asyncio.run(mcp.list_tools())]
+          expected = ["search_restaurants", "get_menu", "add_to_cart", "view_cart",
+                      "preview_order", "place_order", "track_order", "cancel_order"]
+          assert names == expected, names
+          print("MCP tools OK:", names)
+          PY
