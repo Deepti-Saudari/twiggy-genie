@@ -573,9 +573,29 @@ def place_order(
             http_status=409,
         )
     if confirmation.status == "invalidated":
+        # Two causes, told apart without extra columns: a newer preview issued another
+        # confirmation (CONFIRMATION_INVALID), or the cart changed after this preview
+        # (CART_CHANGED, the same code the snapshot-hash check below returns).
+        newer_preview_exists = (
+            session.scalar(
+                select(OrderConfirmation.confirmation_id)
+                .where(
+                    OrderConfirmation.user_id == user.id,
+                    OrderConfirmation.created_at > confirmation.created_at,
+                )
+                .limit(1)
+            )
+            is not None
+        )
+        if newer_preview_exists:
+            raise OrderServiceError(
+                error_code="CONFIRMATION_INVALID",
+                message="This confirmation ID has been invalidated by a newer preview.",
+                http_status=409,
+            )
         raise OrderServiceError(
-            error_code="CONFIRMATION_INVALID",
-            message="This confirmation ID has been invalidated by a newer preview.",
+            error_code="CART_CHANGED",
+            message="Your cart changed after this preview. Please preview your order again.",
             http_status=409,
         )
     if (

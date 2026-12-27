@@ -67,6 +67,43 @@ function isOrderPreview(data: Record<string, unknown>): data is Record<string, u
   );
 }
 
+/**
+ * Tools that mean the user has moved on to a different task. After one of them succeeds,
+ * an earlier preview is no longer shown as the current order summary; asking Genie to
+ * preview again produces a fresh one from the backend cart.
+ */
+const UNRELATED_TO_PREVIEW = new Set(["search_restaurants", "get_menu", "track_order", "cancel_order"]);
+
+/** Tools whose success means the cart changed, so any earlier preview described another cart. */
+const CART_CHANGING = new Set(["add_to_cart", "place_order"]);
+
+/**
+ * True only if a preview still describes the backend cart exactly (same restaurant, same
+ * dishes and quantities) and has not expired. Used whenever a preview is restored or kept
+ * across a cart refresh, so the backend cart stays the source of truth.
+ */
+export function previewMatchesCart(
+  preview: OrderPreviewPayload | null,
+  cart: CartSnapshot | null,
+  now: number = Date.now(),
+): boolean {
+  if (!preview || !cart || cart.items.length === 0) return false;
+  if (preview.expires_at) {
+    const expires = Date.parse(preview.expires_at);
+    if (Number.isFinite(expires) && expires <= now) return false;
+  }
+  const cartRestaurant = cart.restaurant?.id ?? null;
+  if (cartRestaurant !== null && preview.restaurant?.id && cartRestaurant !== preview.restaurant.id) {
+    return false;
+  }
+  const key = (items: { dish_id: string; quantity: number }[]) =>
+    items
+      .map((i) => `${i.dish_id}x${i.quantity}`)
+      .sort()
+      .join(",");
+  return key(preview.items) === key(cart.items);
+}
+
 const STAGE_RANK: Record<string, number> = {
   PLACED: 0,
   ACCEPTED: 1,
@@ -215,6 +252,11 @@ export function applySSEEvent(
       let nextOrderLastCheckedAt = state.orderLastCheckedAt;
       let nextOrderStatusUnchanged = state.orderStatusUnchanged;
 
+      if (!isError && UNRELATED_TO_PREVIEW.has(toolName)) {
+        // The user moved on to another task: the old preview is no longer the current summary.
+        nextPreview = null;
+      }
+
       if (!isError && payload) {
         if (toolName === "view_cart" || toolName === "add_to_cart") {
           if (isCartSnapshot(payload)) {
@@ -293,9 +335,12 @@ export function applySSEEvent(
 
     case "cart_updated": {
       if (isCartSnapshot(data)) {
+        // The backend only sends this after the cart really changed, which invalidated
+        // every earlier confirmation ID; drop the preview so it cannot be acted on.
         return {
           ...state,
           cart: data,
+          orderPreview: null,
         };
       }
       return state;
@@ -372,6 +417,12 @@ export function applySSEEvent(
   }
 }
 
+/**
+ * The preview that was current at the end of a saved conversation, by the same rules the
+ * live reducer uses. History cannot see cart changes made outside the chat (cart buttons,
+ * another conversation, MCP), so callers must also check it with `previewMatchesCart`
+ * against the backend cart before showing it.
+ */
 export function extractLatestPreviewFromMessages(
   messages: ChatMessage[],
 ): OrderPreviewPayload | null {
@@ -380,7 +431,7 @@ export function extractLatestPreviewFromMessages(
     if (msg.role !== "assistant") continue;
     for (const trace of msg.tool_traces ?? []) {
       if (trace.is_error || !trace.data) continue;
-      if (trace.tool_name === "add_to_cart" || trace.tool_name === "place_order") {
+      if (CART_CHANGING.has(trace.tool_name) || UNRELATED_TO_PREVIEW.has(trace.tool_name)) {
         latest = null;
       } else if (trace.tool_name === "preview_order" && isOrderPreview(trace.data)) {
         latest = trace.data;
@@ -388,6 +439,18 @@ export function extractLatestPreviewFromMessages(
     }
   }
   return latest;
+}
+
+/** Id of the assistant message that produced the latest successful preview (where its card belongs). */
+export function findPreviewOwnerId(messages: ChatMessage[]): string | null {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg.role !== "assistant") continue;
+    if ((msg.tool_traces ?? []).some((t) => t.tool_name === "preview_order" && !t.is_error && t.status !== "error")) {
+      return msg.id;
+    }
+  }
+  return null;
 }
 
 export function extractLatestTrackedOrderFromMessages(

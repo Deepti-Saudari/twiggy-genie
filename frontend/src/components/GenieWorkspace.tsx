@@ -42,6 +42,8 @@ import {
   createInitialTurnState,
   extractLatestPreviewFromMessages,
   extractLatestTrackedOrderFromMessages,
+  findPreviewOwnerId,
+  previewMatchesCart,
 } from "@/lib/chatState";
 import {
   TOOL_ACTIVITY_LABELS,
@@ -170,20 +172,33 @@ export function GenieWorkspace({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
+  // Every cart write bumps this version. A response that started before a newer write
+  // finished is discarded, so an older snapshot can never overwrite newer cart state.
+  const cartVersionRef = useRef(0);
+  const commitCart = useCallback((next: CartSnapshot | null) => {
+    cartVersionRef.current += 1;
+    setCart(next);
+  }, []);
+
   const refreshSidebarAndCart = useCallback(async () => {
+    const versionAtStart = cartVersionRef.current;
     try {
       const [convRes, cartRes] = await Promise.all([
         fetchConversations(token),
         fetchCart(token),
       ]);
       setConversations(convRes.items);
-      setCart(cartRes);
+      if (cartVersionRef.current !== versionAtStart) return; // a newer cart write won
+      commitCart(cartRes);
+      // The backend cart is the source of truth: a preview that no longer describes it
+      // (cleared, edited elsewhere, or expired) stops being the current preview.
+      setOrderPreview((current) => (current && !previewMatchesCart(current, cartRes) ? null : current));
     } catch (err) {
       if (err instanceof APIError && err.status === 401) {
         onLogout();
       }
     }
-  }, [token, onLogout]);
+  }, [token, onLogout, commitCart]);
 
   useEffect(() => {
     void refreshSidebarAndCart();
@@ -381,17 +396,21 @@ export function GenieWorkspace({
     setErrorBanner(null);
     try {
       const updated = await action();
-      setCart(updated);
-      // Any cart change invalidates an existing preview (the backend also enforces this).
+      commitCart(updated);
+      // Any cart change invalidates an existing preview; the backend has already
+      // invalidated its confirmation ID in the same transaction.
       if (invalidatesPreview) setOrderPreview(null);
+      else setOrderPreview((current) => (current && !previewMatchesCart(current, updated) ? null : current));
     } catch (err) {
       if (err instanceof APIError && err.status === 401) {
         onLogout();
         return;
       }
       setErrorBanner(err instanceof Error ? err.message : "Could not update your cart.");
+      const versionAtStart = cartVersionRef.current;
       try {
-        setCart(await fetchCart(token));
+        const latest = await fetchCart(token);
+        if (cartVersionRef.current === versionAtStart) commitCart(latest);
       } catch {
         // keep last known cart
       }
@@ -496,15 +515,18 @@ export function GenieWorkspace({
         tool_traces: m.tool_traces ?? [],
         created_at: m.created_at,
       }));
+      const latestCart = await fetchCart(token);
       setActiveConvId(detail.id);
       setMessages(loadedMessages);
-      setOrderPreview(extractLatestPreviewFromMessages(loadedMessages));
+      // A preview saved in history is restored only if it still matches the backend cart;
+      // otherwise it is history, not the current order summary.
+      const recoveredPreview = extractLatestPreviewFromMessages(loadedMessages);
+      setOrderPreview(previewMatchesCart(recoveredPreview, latestCart) ? recoveredPreview : null);
       const recoveredOrder = extractLatestTrackedOrderFromMessages(loadedMessages);
       setTrackedOrder(recoveredOrder);
       setOrderLastCheckedAt(recoveredOrder?.updated_at ?? null);
       setOrderStatusUnchanged(null);
-      const latestCart = await fetchCart(token);
-      setCart(latestCart);
+      commitCart(latestCart);
       setMobilePane("chat");
     } catch (err) {
       if (err instanceof APIError && err.status === 401) {
@@ -574,6 +596,8 @@ export function GenieWorkspace({
         signal: controller.signal,
         onEvent: (evt) => {
           const tracesBefore = turnState.assistantMessage.tool_traces;
+          const cartBefore = turnState.cart;
+          const previewBefore = turnState.orderPreview;
           turnState = applySSEEvent(turnState, evt);
           if (evt.event === "tool_call" || evt.event === "tool_result") {
             recordToolTiming(
@@ -594,8 +618,11 @@ export function GenieWorkspace({
           if (turnState.conversationId) {
             setActiveConvId(turnState.conversationId);
           }
-          setCart(turnState.cart);
-          setOrderPreview(turnState.orderPreview);
+          // Push cart / preview only when this event changed them. Re-sending the values
+          // captured at the start of the turn would overwrite newer state (for example the
+          // cart being cleared from the panel while Genie was still answering).
+          if (turnState.cart !== cartBefore) commitCart(turnState.cart);
+          if (turnState.orderPreview !== previewBefore) setOrderPreview(turnState.orderPreview);
           setTrackedOrder(turnState.trackedOrder);
           setOrderLastCheckedAt(turnState.orderLastCheckedAt);
           setOrderStatusUnchanged(turnState.orderStatusUnchanged);
@@ -741,8 +768,31 @@ export function GenieWorkspace({
   const tileBudgetLeft = user.budget !== null && cart ? user.budget - cart.subtotal : null;
   const guardNotes = messages.flatMap((m) => m.tool_traces.flatMap((t) => guardrailNotes(t)));
   const tileGuardChecks = guardNotes.length;
-  const blockingNotes = guardNotes.filter((n) => n.outcome !== "passed");
-  const latestBlock = blockingNotes.length > 0 ? blockingNotes[blockingNotes.length - 1] : null;
+  // A budget warning describes one particular preview, so it is shown only while that
+  // preview is current; other blocks (diet, allergen, closed) stay as the latest result.
+  const blockingNotes = guardNotes.filter((n) => n.outcome !== "passed" && n.kind !== "budget");
+  const activeBudgetNote =
+    orderPreview?.over_budget
+      ? { short: "Over budget", text: `Budget check: preview total ${formatINR(orderPreview.total)} is over your limit` }
+      : null;
+  const latestBlock =
+    activeBudgetNote ?? (blockingNotes.length > 0 ? blockingNotes[blockingNotes.length - 1] : null);
+  const previewOwnerId = orderPreview ? findPreviewOwnerId(messages) : null;
+
+  // Only the single current preview is ever rendered (and therefore actionable).
+  const renderPreviewCard = (preview: OrderPreviewPayload) => (
+    <div className="preview-wrap">
+      <OrderPreviewCard
+        preview={preview}
+        busy={isStreaming}
+        onSendAction={(text, options) => void sendMessage(text, options)}
+        onRequestChange={(draft) => {
+          setInput(draft);
+          inputRef.current?.focus();
+        }}
+      />
+    </div>
+  );
   const cartCount = cart ? cart.item_count : null;
   const dietBadgeClass =
     user.diet === "nonveg" ? "badge-nonveg" : user.diet === "egg" || user.diet === "eggetarian" ? "badge-egg" : "badge-veg";
@@ -1100,23 +1150,14 @@ export function GenieWorkspace({
                       onAsk={(prompt) => void sendMessage(prompt)}
                     />
                   )}
+                  {/* The current preview sits with the reply that produced it, so later,
+                      unrelated replies never repeat it underneath them. */}
+                  {orderPreview && msg.id === previewOwnerId && renderPreviewCard(orderPreview)}
                 </div>
               ))
             )}
 
-            {orderPreview && !showDiscover && (
-              <div className="preview-wrap">
-                <OrderPreviewCard
-                  preview={orderPreview}
-                  busy={isStreaming}
-                  onSendAction={(text, options) => void sendMessage(text, options)}
-                  onRequestChange={(draft) => {
-                    setInput(draft);
-                    inputRef.current?.focus();
-                  }}
-                />
-              </div>
-            )}
+            {orderPreview && !showDiscover && previewOwnerId === null && renderPreviewCard(orderPreview)}
           </div>
 
           <div className="composer-wrap">

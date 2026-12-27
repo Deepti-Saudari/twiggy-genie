@@ -22,7 +22,15 @@ from backend.app.cart_schemas import (
     CartRestaurantSummary,
 )
 from backend.app.config import Settings
-from backend.app.models import AuditLog, Cart, CartItem, Dish, Restaurant, User
+from backend.app.models import (
+    AuditLog,
+    Cart,
+    CartItem,
+    Dish,
+    OrderConfirmation,
+    Restaurant,
+    User,
+)
 from backend.app.security import ensure_utc
 from backend.app.services.guards import (
     GuardrailViolation,
@@ -55,6 +63,24 @@ def _record_cart_audit(
             reason=reason,
             metadata_json=json.dumps(metadata) if metadata else None,
         )
+    )
+
+
+def _invalidate_pending_confirmations(session: Session, user_id: str) -> None:
+    """Any successful cart change makes every outstanding order preview stale.
+
+    The preview's ``confirmation_id`` described the old cart, so it must never be
+    usable again, even if the cart later returns to an identical state (for example
+    clear -> re-add the same dish). ``place_order`` reports these as ``CART_CHANGED``.
+    Runs in the caller's transaction, so it commits atomically with the cart change.
+    """
+    session.execute(
+        update(OrderConfirmation)
+        .where(
+            OrderConfirmation.user_id == user_id,
+            OrderConfirmation.status == "pending",
+        )
+        .values(status="invalidated")
     )
 
 
@@ -399,6 +425,7 @@ def add_cart_item(
 
     _upsert_line_quantity(session, cart_id=cart.id, dish=dish, quantity=quantity, mode=mode)
 
+    _invalidate_pending_confirmations(session, user.id)
     _record_cart_audit(
         session,
         user_id=user.id,
@@ -443,6 +470,7 @@ def _remove_dish_line(
     session.execute(delete(CartItem).where(CartItem.id == line.id))
     if remaining == 0:
         cart.restaurant_id = None
+    _invalidate_pending_confirmations(session, user.id)
     _record_cart_audit(
         session,
         user_id=user.id,
@@ -507,6 +535,7 @@ def update_cart_item(
         raise
 
     item.quantity = quantity
+    _invalidate_pending_confirmations(session, user.id)
     _record_cart_audit(
         session,
         user_id=user.id,
@@ -542,6 +571,7 @@ def remove_cart_item(
     if remaining_count == 0:
         cart.restaurant_id = None
 
+    _invalidate_pending_confirmations(session, user.id)
     _record_cart_audit(
         session,
         user_id=user.id,
@@ -568,6 +598,7 @@ def clear_cart(
 
     session.execute(delete(CartItem).where(CartItem.cart_id == cart.id))
     cart.restaurant_id = None
+    _invalidate_pending_confirmations(session, user.id)
     _record_cart_audit(
         session,
         user_id=user.id,

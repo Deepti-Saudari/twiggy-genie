@@ -59,7 +59,7 @@ from backend.app.agent.providers import (
 )
 from backend.app.config import Settings
 from backend.app.db import utcnow
-from backend.app.models import Conversation, Message, User
+from backend.app.models import Conversation, Message, OrderConfirmation, User
 from backend.app.security import ensure_utc
 
 logger = logging.getLogger(__name__)
@@ -110,6 +110,30 @@ def _get_or_create_conversation(
     session.commit()
     session.refresh(conv)
     return conv, True
+
+
+def _pending_preview_still_valid(
+    session: Session, user: User, preview: Any | None
+) -> Any | None:
+    """Keep a preview recovered from chat history only if the server still honours it.
+
+    Chat history cannot see cart changes made outside the conversation (the website's
+    cart buttons, another conversation, or MCP). Those changes invalidate the preview's
+    confirmation in the database, so the database is the source of truth here: a
+    stale preview must not reach the system prompt or the confirmation gate.
+    """
+    if preview is None:
+        return None
+    row = session.scalar(
+        select(OrderConfirmation).where(
+            OrderConfirmation.confirmation_id == preview.confirmation_id,
+            OrderConfirmation.user_id == user.id,
+        )
+    )
+    # Expiry is left to place_order, which reports it as CONFIRMATION_EXPIRED.
+    if row is None or row.status in ("invalidated", "consumed"):
+        return None
+    return preview
 
 
 def _load_recent_messages(
@@ -383,7 +407,9 @@ async def run_agent_turn(
     recent_history = _load_recent_messages(
         session, conv.id, limit=settings.agent_max_history_messages
     )
-    pending_preview = extract_latest_pending_preview(recent_history)
+    pending_preview = _pending_preview_still_valid(
+        session, user, extract_latest_pending_preview(recent_history)
+    )
     previous_assistant_text = last_assistant_text(recent_history)
     llm_messages = _build_llm_history(recent_history, message)
 
