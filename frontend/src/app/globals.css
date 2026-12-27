@@ -4547,6 +4547,198 @@ a {
   }
 }
 
+/* ---------- Responsive header & sidebar ----------
+   Header: three grid columns. The brand never shrinks; the nav takes the remaining space and is
+   hidden (JS: .nav-collapsed) only when its links genuinely do not fit; the right group's
+   variable-length text (allergen list, user name) is capped with an ellipsis (full text in title).
+   Sidebar: a collapsible grid column on desktop; an overlay drawer at <=1080px. */
+.topbar {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) minmax(0, auto);
+  align-items: center;
+  column-gap: 16px;
+}
+.topbar-left {
+  min-width: max-content;
+}
+.topbar-left > .topbar-brand {
+  flex-shrink: 0;
+  min-width: max-content;
+}
+.topnav {
+  display: flex;
+  justify-content: safe center;
+  min-width: 0;
+  overflow: hidden;
+}
+.topbar.nav-collapsed .topnav {
+  visibility: hidden;
+}
+.topbar-right {
+  justify-content: flex-end;
+  min-width: 0;
+}
+.topbar-right > * {
+  flex-shrink: 0;
+}
+.topbar-right > .topbar-allergens {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-right > .topbar-allergens {
+  max-width: 22ch;
+}
+.topbar-right > .profile-pill {
+  flex-shrink: 1;
+  min-width: 0;
+}
+.profile-pill > .profile-name {
+  min-width: 0;
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (min-width: 641px) {
+  /* Block (not flex) so the ellipsis applies; small screens keep hiding the badges. */
+  .topbar-right > .topbar-allergens {
+    display: inline-block;
+    line-height: 33px;
+  }
+}
+
+/* Sidebar column widths as variables, so collapse states compose with every breakpoint. */
+.workspace > .workspace-grid {
+  --sb-col: 232px;
+  --panel-col: 340px;
+  grid-template-columns: var(--sb-col) minmax(0, 1fr) var(--panel-col);
+  transition: grid-template-columns 300ms var(--ease-out);
+}
+.workspace > .workspace-grid.panel-collapsed {
+  --panel-col: 0px;
+}
+.workspace > .workspace-grid.sidebar-collapsed {
+  --sb-col: 0px;
+}
+.workspace-grid.sidebar-collapsed > .sidebar {
+  visibility: hidden;
+  overflow: hidden;
+  padding-left: 0;
+  padding-right: 0;
+  border-right-color: transparent;
+  transition: visibility 0s linear 300ms;
+}
+.sidebar-drawer-head {
+  display: none;
+}
+.drawer-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+}
+.drawer-nav a {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 600;
+  text-decoration: none;
+}
+.drawer-nav a:hover,
+.drawer-nav a:focus-visible {
+  background: var(--soft);
+}
+.drawer-nav a.active {
+  background: var(--soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+/* Tracker buttons size from their label and wrap in the narrow side panel, never clip.
+   (!important: the component sets flex: 1 inline, whose zero basis prevented wrapping.) */
+.tracker-actions > .btn {
+  flex: 1 1 max-content !important;
+}
+@keyframes drawer-fade {
+  from {
+    opacity: 0;
+  }
+}
+.sidebar-backdrop {
+  position: fixed;
+  inset: var(--topbar-h) 0 0 0;
+  z-index: 29;
+  background: rgba(20, 20, 20, 0.32);
+  animation: drawer-fade 200ms var(--ease-out) both;
+}
+
+@media (max-width: 1280px) {
+  .workspace > .workspace-grid {
+    --sb-col: 216px;
+    --panel-col: 320px;
+  }
+}
+@media (max-width: 1080px) {
+  .workspace > .workspace-grid {
+    --panel-col: 330px;
+    grid-template-columns: minmax(0, 1fr) var(--panel-col);
+  }
+  .sidebar {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* No slide when the window crosses this breakpoint; only real open/close animates. */
+    transition: none;
+  }
+  .sidebar.is-drawer {
+    transition:
+      transform 0.42s var(--ease-out),
+      visibility 0s linear 0.42s;
+  }
+  .sidebar.is-drawer.mobile-open {
+    transition:
+      transform 0.42s var(--ease-out),
+      visibility 0s linear 0s;
+  }
+  .sidebar-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sidebar-drawer-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-2);
+  }
+  .sidebar-close {
+    width: 44px;
+    min-height: 44px;
+    padding: 0;
+  }
+}
+@media (max-width: 820px) {
+  .workspace > .workspace-grid,
+  .workspace > .workspace-grid.panel-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 640px) {
+  .topbar {
+    column-gap: 8px;
+  }
+  .profile-pill > .profile-name {
+    max-width: 10ch;
+  }
+}
+
 /* ---------- Reduced motion ---------- */
 
 @media (prefers-reduced-motion: reduce) {
@@ -4593,6 +4785,13 @@ a {
 /* ---- One content column: hero, chips and the chat input share a left edge ---- */
 .chat-pane {
   --gutter-min: 24px;
+  /* One content column for hero, chips, chat and composer; wider on large displays. */
+  --col-max: 820px;
+}
+@media (min-width: 1800px) {
+  .chat-pane {
+    --col-max: 1040px;
+  }
 }
 .chat-pane .chat-scroll {
   scrollbar-gutter: stable;
@@ -4602,8 +4801,8 @@ a {
 }
 .chat-pane .chat-scroll > *,
 .chat-pane .chat-scroll.is-discover > .alert {
-  margin-left: max(var(--gutter-min), calc((100cqi - 820px) / 2));
-  margin-right: max(var(--gutter-min), calc((100cqi - 820px) / 2));
+  margin-left: max(var(--gutter-min), calc((100cqi - var(--col-max)) / 2));
+  margin-right: max(var(--gutter-min), calc((100cqi - var(--col-max)) / 2));
 }
 .chat-pane .chat-scroll > .empty-state.discover {
   width: auto;
@@ -4617,8 +4816,8 @@ a {
   padding-right: 0;
 }
 .chat-pane .composer-wrap > * {
-  margin-left: max(var(--gutter-min), calc((100cqi - 820px) / 2));
-  margin-right: max(var(--gutter-min), calc((100cqi - 820px) / 2));
+  margin-left: max(var(--gutter-min), calc((100cqi - var(--col-max)) / 2));
+  margin-right: max(var(--gutter-min), calc((100cqi - var(--col-max)) / 2));
 }
 .discover .rose-hero {
   margin: 24px 0 0;

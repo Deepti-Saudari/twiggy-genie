@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { APIError, updateProfile } from "@/lib/api";
 import {
   ALLERGEN_OPTIONS,
@@ -36,6 +36,27 @@ export function ProfileModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  // Latest onClose without re-running the mount effect on every parent render.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Dialog keyboard behaviour: focus moves in on open, Escape closes, focus returns on close.
+  useEffect(() => {
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    closeRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onCloseRef.current();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      previouslyFocused?.focus?.();
+    };
+  }, []);
 
   function toggleAllergen(code: string) {
     setAllergens((prev) =>
@@ -76,11 +97,20 @@ export function ProfileModal({
   }
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="User profile">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="User profile"
+      onMouseDown={(e) => {
+        // A press on the backdrop itself (not inside the card) closes the dialog.
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <div className="modal-card">
         <div className="modal-header">
           <h2>Your Profile &amp; Safety Rules</h2>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
+          <button ref={closeRef} type="button" className="btn btn-ghost btn-sm" onClick={onClose}>
             Close
           </button>
         </div>

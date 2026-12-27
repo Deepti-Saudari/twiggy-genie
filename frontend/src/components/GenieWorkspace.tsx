@@ -58,13 +58,16 @@ import {
 import { CartPanel } from "./CartPanel";
 import { DiscoverHome } from "./DiscoverHome";
 import { GenieMark, GenieWordmark } from "./GenieMark";
-import { ArrowIcon, BagIcon, MenuIcon, MicIcon } from "./Icons";
+import { ArrowIcon, BagIcon, CrossIcon, MenuIcon, MicIcon } from "./Icons";
 import { OrderPreviewCard } from "./OrderPreviewCard";
 import { ResultCards } from "./ResultCards";
 import { OrderTrackerCard } from "./OrderTrackerCard";
 import { ProfileModal } from "./ProfileModal";
 import { ToolActivityList, type ToolTiming } from "./ToolActivityList";
 import { guardrailNotes } from "@/lib/guardrails";
+
+/** Below this width the conversations sidebar is an overlay drawer (matches globals.css). */
+const DRAWER_QUERY = "(max-width: 1080px)";
 
 /** Status line while Genie works, from the tool that is actually running. */
 const AGENT_STATUS: Record<string, string> = {
@@ -124,6 +127,15 @@ export function GenieWorkspace({
   const [profileOpen, setProfileOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<"chat" | "side">("chat");
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  // Desktop: the sidebar is a grid column that the menu button collapses / expands.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  // Narrow screens: the sidebar is an overlay drawer (sidebarOpen).
+  const [isDrawerMode, setIsDrawerMode] = useState(false);
+  // True when the header nav does not fit; its links then live in the sidebar / drawer.
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const navRef = useRef<HTMLElement | null>(null);
+  const sidebarToggleRef = useRef<HTMLButtonElement | null>(null);
+  const sidebarCloseRef = useRef<HTMLButtonElement | null>(null);
   const [suggestions, setSuggestions] = useState<SuggestionsResponse | null>(null);
   const [dictation, setDictation] = useState<DictationSnapshot | null>(null);
   const [voiceSupported, setVoiceSupported] = useState(false);
@@ -735,6 +747,107 @@ export function GenieWorkspace({
   const dietBadgeClass =
     user.diet === "nonveg" ? "badge-nonveg" : user.diet === "egg" || user.diet === "eggetarian" ? "badge-egg" : "badge-veg";
 
+  // Drawer vs. column sidebar follows the same breakpoint as the CSS.
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia(DRAWER_QUERY);
+    const sync = () => {
+      setIsDrawerMode(mq.matches);
+      if (!mq.matches) setSidebarOpen(false); // never leave an invisible open drawer behind
+    };
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
+
+  // Header nav collapses only when its links genuinely do not fit (content-driven, not a fixed
+  // breakpoint): the nav keeps its grid column while hidden, so the measurement never oscillates.
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || typeof ResizeObserver === "undefined") return;
+    const check = () => setNavCollapsed(nav.scrollWidth > nav.clientWidth + 1);
+    const ro = new ResizeObserver(check);
+    ro.observe(nav);
+    nav.querySelectorAll("a").forEach((a) => ro.observe(a));
+    check();
+    void document.fonts?.ready.then(check);
+    return () => ro.disconnect();
+  }, []);
+
+  // Drawer: move focus in when it opens; Escape closes it and returns focus to the menu button.
+  const drawerOpen = isDrawerMode && sidebarOpen;
+  useEffect(() => {
+    if (!drawerOpen) return;
+    sidebarCloseRef.current?.focus();
+    const onKey = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSidebarOpen(false);
+        sidebarToggleRef.current?.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [drawerOpen]);
+
+  function toggleSidebar() {
+    if (isDrawerMode) setSidebarOpen((prev) => !prev);
+    else setSidebarCollapsed((prev) => !prev);
+  }
+
+  function closeDrawer() {
+    setSidebarOpen(false);
+    sidebarToggleRef.current?.focus();
+  }
+
+  const sidebarExpanded = isDrawerMode ? sidebarOpen : !sidebarCollapsed;
+
+  const renderNavLinks = () => (
+    <>
+      <a
+        href="#discover"
+        className={showDiscover ? "active" : ""}
+        aria-current={showDiscover ? "page" : undefined}
+        onClick={(e) => {
+          e.preventDefault();
+          goDiscover();
+        }}
+      >
+        Discover
+      </a>
+      <a
+        href="#chat"
+        className={!showDiscover ? "active" : ""}
+        aria-current={!showDiscover ? "page" : undefined}
+        onClick={(e) => {
+          e.preventDefault();
+          goChat();
+        }}
+      >
+        Chat with Genie
+      </a>
+      <a
+        href="#orders"
+        onClick={(e) => {
+          e.preventDefault();
+          goOrders();
+        }}
+      >
+        Orders
+      </a>
+      <a
+        href="#profile"
+        onClick={(e) => {
+          e.preventDefault();
+          setSidebarOpen(false);
+          setProfileOpen(true);
+        }}
+      >
+        Profile
+      </a>
+    </>
+  );
+
   // Cart pill bounces once when the real cart count changes (not on first load).
   useEffect(() => {
     const prev = prevCartCountRef.current;
@@ -744,61 +857,24 @@ export function GenieWorkspace({
 
   return (
     <div className="workspace">
-      <header className="topbar">
+      <header className={`topbar${navCollapsed ? " nav-collapsed" : ""}`}>
         <div className="topbar-left">
           <button
+            ref={sidebarToggleRef}
             type="button"
-            className="btn btn-ghost btn-sm icon-btn"
-            onClick={() => setSidebarOpen((prev) => !prev)}
+            className="btn btn-ghost btn-sm icon-btn sidebar-toggle"
+            onClick={toggleSidebar}
             aria-label="Toggle conversations"
-            aria-expanded={sidebarOpen}
+            aria-expanded={sidebarExpanded}
+            aria-controls="conversation-sidebar"
           >
             <MenuIcon size={19} />
           </button>
           <GenieWordmark size={30} className="topbar-brand" />
         </div>
 
-        <nav className="topnav" aria-label="Main">
-          <a
-            href="#discover"
-            className={showDiscover ? "active" : ""}
-            aria-current={showDiscover ? "page" : undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              goDiscover();
-            }}
-          >
-            Discover
-          </a>
-          <a
-            href="#chat"
-            className={!showDiscover ? "active" : ""}
-            aria-current={!showDiscover ? "page" : undefined}
-            onClick={(e) => {
-              e.preventDefault();
-              goChat();
-            }}
-          >
-            Chat with Genie
-          </a>
-          <a
-            href="#orders"
-            onClick={(e) => {
-              e.preventDefault();
-              goOrders();
-            }}
-          >
-            Orders
-          </a>
-          <a
-            href="#profile"
-            onClick={(e) => {
-              e.preventDefault();
-              setProfileOpen(true);
-            }}
-          >
-            Profile
-          </a>
+        <nav ref={navRef} className="topnav" aria-label="Main" aria-hidden={navCollapsed || undefined}>
+          {renderNavLinks()}
         </nav>
 
         <div className="topbar-right">
@@ -806,7 +882,10 @@ export function GenieWorkspace({
             {formatDietLabel(user.diet)}
           </span>
           {user.allergens.length > 0 && (
-            <span className="badge badge-neutral topbar-badge" title="Restricted allergens">
+            <span
+              className="badge badge-neutral topbar-badge topbar-allergens"
+              title={`Restricted allergens: ${user.allergens.join(", ")}`}
+            >
               No {user.allergens.join(", ")}
             </span>
           )}
@@ -832,6 +911,7 @@ export function GenieWorkspace({
             type="button"
             className="profile-pill"
             onClick={() => setProfileOpen(true)}
+            title={user.name ? `${user.name} · ${user.city}` : user.city}
           >
             <span className="profile-avatar" aria-hidden="true">
               {(user.name || "?").trim().charAt(0).toUpperCase()}
@@ -872,8 +952,34 @@ export function GenieWorkspace({
         </button>
       </div>
 
-      <div className={`workspace-grid ${panelOpen ? "" : "panel-collapsed"}`}>
-        <aside className={`sidebar ${sidebarOpen ? "mobile-open" : ""}`}>
+      <div
+        className={`workspace-grid ${panelOpen ? "" : "panel-collapsed"}${
+          sidebarCollapsed && !isDrawerMode ? " sidebar-collapsed" : ""
+        }`}
+      >
+        {drawerOpen && <div className="sidebar-backdrop" aria-hidden="true" onClick={closeDrawer} />}
+        <aside
+          id="conversation-sidebar"
+          className={`sidebar ${sidebarOpen ? "mobile-open" : ""}${isDrawerMode ? " is-drawer" : ""}`}
+          aria-label="Conversations"
+        >
+          <div className="sidebar-drawer-head">
+            <span className="sidebar-drawer-title">Menu</span>
+            <button
+              ref={sidebarCloseRef}
+              type="button"
+              className="btn btn-ghost btn-sm icon-btn sidebar-close"
+              onClick={closeDrawer}
+              aria-label="Close conversations"
+            >
+              <CrossIcon size={16} />
+            </button>
+          </div>
+          {navCollapsed && (
+            <nav className="drawer-nav" aria-label="Main">
+              {renderNavLinks()}
+            </nav>
+          )}
           <button
             type="button"
             className="btn btn-primary btn-sm"
