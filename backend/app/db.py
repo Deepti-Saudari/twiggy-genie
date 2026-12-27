@@ -111,6 +111,42 @@ def init_db(engine: Engine | None = None) -> None:
     Base.metadata.create_all(bind=target_engine)
 
 
+def ensure_canonical_allergens(engine: Engine | None = None) -> int:
+    """Insert any of the seven canonical allergen codes that are missing.
+
+    User profiles are validated against the ``allergens`` table. Before this,
+    only the dataset import filled that table, so on a fresh, unseeded database
+    every allergen (even "dairy") was rejected as unknown at registration.
+
+    Insert-only and idempotent: existing rows are never updated or deleted, no
+    other table is touched, and unknown codes are still rejected by validation.
+    Returns the number of rows inserted.
+    """
+    # Imported lazily: seed.py imports this module.
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    from backend.app.models import Allergen
+    from backend.app.seed import CANONICAL_ALLERGENS
+
+    target_engine = engine if engine is not None else get_engine()
+    with Session(target_engine) as session:
+        existing = set(session.scalars(select(Allergen.code)).all())
+        missing = [code for code in CANONICAL_ALLERGENS if code not in existing]
+        if not missing:
+            return 0
+        session.add_all(
+            Allergen(code=code, display_name=CANONICAL_ALLERGENS[code]) for code in missing
+        )
+        try:
+            session.commit()
+        except IntegrityError:
+            # Another worker inserted them concurrently; the rows now exist.
+            session.rollback()
+            return 0
+        return len(missing)
+
+
 def get_db() -> Generator[Session, None, None]:
     """FastAPI-compatible dependency yielding a managed database session.
 

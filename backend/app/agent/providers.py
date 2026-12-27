@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import traceback
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -565,6 +566,18 @@ class GroqProvider(LLMProvider):
         )
 
 
+_PLACEHOLDER_KEY = re.compile(r"^your_[a-z0-9_]*_here$", re.IGNORECASE)
+
+
+def _missing_key_reason(secret: str, env_name: str) -> str | None:
+    """Why a configured key is unusable (None if it looks usable). Never echoes the key."""
+    if not secret.strip():
+        return f"{env_name} is not configured."
+    if _PLACEHOLDER_KEY.match(secret.strip()):
+        return f"{env_name} is still the .env.example placeholder; set a real key in .env."
+    return None
+
+
 def build_llm_provider(settings: Settings) -> LLMProvider:
     """Instantiate the configured LLM provider without exposing API keys."""
     provider = settings.llm_provider
@@ -575,11 +588,9 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
         )
     if provider == "gemini":
         secret = settings.gemini_api_key.get_secret_value() if settings.gemini_api_key else ""
-        if not secret.strip():
-            raise LLMProviderError(
-                "PROVIDER_MISSING_KEY",
-                "GEMINI_API_KEY is not configured.",
-            )
+        reason = _missing_key_reason(secret, "GEMINI_API_KEY")
+        if reason:
+            raise LLMProviderError("PROVIDER_MISSING_KEY", reason)
         return GeminiProvider(
             api_key=secret,
             model=settings.llm_model or None,
@@ -587,11 +598,9 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
         )
     if provider == "groq":
         secret = settings.groq_api_key.get_secret_value() if settings.groq_api_key else ""
-        if not secret.strip():
-            raise LLMProviderError(
-                "PROVIDER_MISSING_KEY",
-                "GROQ_API_KEY is not configured.",
-            )
+        reason = _missing_key_reason(secret, "GROQ_API_KEY")
+        if reason:
+            raise LLMProviderError("PROVIDER_MISSING_KEY", reason)
         return GroqProvider(
             api_key=secret,
             model=settings.llm_model or None,

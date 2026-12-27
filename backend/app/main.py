@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.routing import Route
 
 from backend.app.config import get_settings
-from backend.app.db import init_db
+from backend.app.db import ensure_canonical_allergens, init_db
 from backend.app.middleware import SecurityHeadersMiddleware, SimpleRateLimitMiddleware
 from backend.app.routers.auth import router as auth_router
 from backend.app.routers.cart import router as cart_router
@@ -44,6 +44,7 @@ def create_app(*, enable_mcp: bool = True) -> FastAPI:
     async def _lifespan(_app: FastAPI):
         if settings.app_env != "test":
             init_db()
+            ensure_canonical_allergens()
         if mcp_server is not None and mcp_client is not None:
             try:
                 async with mcp_server.session_manager.run():

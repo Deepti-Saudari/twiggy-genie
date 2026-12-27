@@ -54,7 +54,12 @@ def main() -> int:
         os.environ["DATABASE_URL"] = f"sqlite:///{db_file}"
         os.environ["BACKEND_BASE_URL"] = base_url
         os.environ["MCP_ENDPOINT_URL"] = f"{base_url}/mcp"
-        os.environ["CORS_ORIGINS"] = "http://127.0.0.1:3000,http://localhost:3000"
+        # Test harness only: allow the port Playwright actually serves the frontend on
+        # (playwright.config.ts passes E2E_FRONTEND_PORT, default 3000).
+        frontend_port = os.environ.get("E2E_FRONTEND_PORT", "3000")
+        os.environ["CORS_ORIGINS"] = (
+            f"http://127.0.0.1:{frontend_port},http://localhost:{frontend_port}"
+        )
         os.environ["LLM_PROVIDER"] = "none"
         # Short simulated lifecycle so live-tracking (G3) pushes are observable in-browser.
         # Dispatch (the end of the cancellable window) is kept well past the ~20 s a voice
