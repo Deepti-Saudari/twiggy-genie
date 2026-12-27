@@ -51,6 +51,16 @@ Record pass or fail and any notes for each step.
 | 14 | Keep dictating continuously for about 70 s (read a long text). | Chrome may restart recognition internally; the transcript keeps growing without losing earlier words; one message at the end. |
 | 15 | Open the app in **Firefox**. | No 🎤 button; typing works normally. |
 | 16 | Repeat steps 2, 6, 7 and 9 in **Microsoft Edge** (optional). | Same results as Chrome. |
+| 17 | **Local stack only** (it needs a placed order). Place an order, then dictate "Actually, I want to change my order" and stay silent. | Sent after about 3 s like any message. Genie checks the order status, explains that a placed order can't be edited, and asks "Would you like me to cancel your current order?". **The order is not cancelled.** |
+| 18 | Reply by voice "maybe", then "show me alternatives". | Each is sent after silence; the order stays uncancelled. |
+| 19 | Dictate "Yes, cancel it" and stay silent 10 s. | **Not sent**; the panel says it is never sent automatically. Press **Done**: sent once, and the order is cancelled. |
+| 20 | Place a fresh order, dictate "I want to change my order", wait for Genie's "Would you like me to cancel your current order?", then dictate only "yes". | "yes" is **held** for Done (not sent by silence). **Done** sends it once; the order is cancelled exactly once. A second **Done** press or tap does not send another message. |
+| 21 | Place a fresh order, get the cancellation question again, then dictate "no, keep it". | The order stays uncancelled (check the tracker card). |
+| 22 | Dictate "order cancel kar do" and stay silent 10 s; then press **Done**. | Held until **Done**. Genie's reply is in **English**, and the order is cancelled once. |
+| 23 | Dictate "cancel my order", then press the panel's **Cancel** button (or Esc). | Nothing is sent and the order is unchanged; the dictation is discarded. |
+| 24 | While dictating, press **Done** twice quickly. | Exactly one `/api/chat` request in DevTools. |
+
+Steps 17–23 need a local stack with a real LLM key (`LLM_PROVIDER=gemini`) to judge Genie's wording; with the scripted `scripts/e2e_backend.py` driver only the send/hold behaviour and the order status are meaningful. Whatever Genie says, the order must only change after an explicit cancel request or a "yes" to its own cancellation question: the backend refuses any cancellation without a server-issued consent token.
 
 ## Recording results
 

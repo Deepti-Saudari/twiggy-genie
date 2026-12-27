@@ -84,6 +84,11 @@ def _parse_call_result(tool_name: str, result: Any) -> MCPToolResult:
             summary = f"Preview total ₹{data.get('total', 0)}."
         elif tool_name == "place_order":
             summary = f"Order {data.get('order_id', '')} placed (status: {data.get('status', '')})."
+        elif tool_name == "cancel_order" and data.get("cancellation_token"):
+            summary = (
+                f"Cancellation token issued for {data.get('order_id', '')} "
+                "(order NOT cancelled yet)."
+            )
         elif tool_name in ("track_order", "cancel_order"):
             summary = f"Order {data.get('order_id', '')} status: {data.get('status', '')}."
         else:

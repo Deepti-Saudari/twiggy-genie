@@ -234,13 +234,31 @@ def _preview_then_confirm_driver(
                         ]
                     )
                 if state["stage"] == 1:
+                    # Two-step consent handshake: request a single-use token first...
                     state["stage"] += 1
+                    return LLMResponse(
+                        tool_calls=[
+                            LLMToolCall(
+                                "t3_consent",
+                                "cancel_order",
+                                {"order_id": state["last_order_id"], "request_consent_token": True},
+                            )
+                        ]
+                    )
+                if state["stage"] == 2:
+                    # ...then cancel with it.
+                    state["stage"] += 1
+                    consent = _extract_last_tool_payload(msgs, "cancel_order") or {}
                     return LLMResponse(
                         tool_calls=[
                             LLMToolCall(
                                 "t3_cancel",
                                 "cancel_order",
-                                {"order_id": state["last_order_id"], "reason": "Eval cancel"},
+                                {
+                                    "order_id": state["last_order_id"],
+                                    "cancellation_token": consent.get("cancellation_token", "cxl_missing"),
+                                    "reason": "Eval cancel",
+                                },
                             )
                         ]
                     )

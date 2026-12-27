@@ -14,6 +14,9 @@ _SECRET_PATTERNS = re.compile(
     r"twg_[A-Za-z0-9_-]{16,}|"
     r"AIza[0-9A-Za-z_-]{20,}|"
     r"gsk_[A-Za-z0-9_-]{16,}|"
+    # Single-use cancellation consent tokens: never streamed to the browser or stored
+    # in chat traces (the model still receives them; see format_untrusted_tool_result).
+    r"cxl_[A-Za-z0-9_-]{16,}|"
     r"postgres(?:ql)?(?:\+[a-z0-9_]+)?://[^\s'\"<>]+|"
     r"(?:api[_-]?key|x-goog-api-key|key)=[A-Za-z0-9._~+/-]{8,}"
     r")",
@@ -133,6 +136,7 @@ def build_system_prompt(
         "confirmation from the user before calling place_order with confirm_high_value=true.\n"
         "9. Never fabricate or reuse a confirmation_id. Use only the latest confirmation_id returned by preview_order.\n"
         "10. If a cart changes after preview, call preview_order again to obtain a fresh confirmation_id.\n"
+        "10b. CANCELLATION NEEDS CONSENT: never call cancel_order unless the user's latest message explicitly asks you to cancel (e.g. 'cancel my order', 'yes, cancel it') or plainly says yes to your own question about cancelling. If the user wants to change, modify or redo an order that is already placed, first call track_order, explain its status and that a placed order cannot be edited (changing it means cancelling it, which is only possible while PLACED, ACCEPTED or PREPARING, and ordering again), then ask: \"Would you like me to cancel your current order?\" and wait. Replies like 'maybe', 'I want to change it' or 'show me alternatives' are NOT consent. If the order cannot be cancelled, explain why and offer alternatives (track it, or start a new order). Only after that explicit agreement, cancel in two calls in the same turn: cancel_order with request_consent_token=true (this only issues a single-use token and cancels nothing), then cancel_order with that cancellation_token. Never request a token for an unclear reply. The system and the server both block cancellation without consent.\n"
         "11. CART EDITS — use add_to_cart precisely:\n"
         "   - quantity changes ('make it two', 'only one', 'do kar do') -> add_to_cart(dish_id, quantity=N, mode='set'); "
         "never mode='add' for a target quantity, and never repeat a call that already succeeded.\n"
@@ -192,6 +196,11 @@ def format_untrusted_tool_result(
 ) -> str:
     """Wrap tool output JSON safely inside explicit untrusted-data delimiters."""
     safe_payload = sanitize_value(payload)
+    # The cancellation token is the one secret the model must see: it passes it back
+    # to cancel_order in the same turn. It is redacted everywhere else (SSE, traces).
+    raw_cancel_token = payload.get("cancellation_token") if isinstance(payload, dict) else None
+    if tool_name == "cancel_order" and isinstance(raw_cancel_token, str) and isinstance(safe_payload, dict):
+        safe_payload["cancellation_token"] = raw_cancel_token
     serialized = json.dumps(safe_payload, ensure_ascii=False)
     # Neutralize any literal closing tag attempt embedded inside catalogue prose.
     serialized = serialized.replace("</untrusted_catalog_data>", "[/untrusted_catalog_data]")

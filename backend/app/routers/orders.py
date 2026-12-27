@@ -18,6 +18,7 @@ from backend.app.deps import get_current_user
 from backend.app.models import User
 from backend.app.order_schemas import (
     CancelOrderRequest,
+    CancellationConsentResponse,
     OrderListResponse,
     OrderPreviewRequest,
     OrderPreviewResponse,
@@ -28,6 +29,7 @@ from backend.app.services.guards import GuardrailViolation
 from backend.app.services.orders import (
     OrderServiceError,
     cancel_order,
+    issue_cancellation_consent,
     get_order,
     list_orders,
     place_order,
@@ -177,6 +179,23 @@ async def stream_order_events(
     )
 
 
+@router.post(
+    "/{order_id}/cancel-consent",
+    response_model=CancellationConsentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def request_cancellation_consent(
+    order_id: str,
+    current_user: User = Depends(get_current_user),
+    session: Session = Depends(get_db),
+) -> CancellationConsentResponse:
+    """Step 1 of 2: after the user explicitly agrees, issue a single-use token for this order."""
+    try:
+        return issue_cancellation_consent(session, current_user, order_id, settings=get_settings())
+    except OrderServiceError as exc:
+        raise HTTPException(status_code=exc.http_status, detail=exc.to_payload()) from exc
+
+
 @router.post("/{order_id}/cancel", response_model=OrderResponse)
 def cancel_user_order(
     order_id: str,
@@ -184,12 +203,17 @@ def cancel_user_order(
     current_user: User = Depends(get_current_user),
     session: Session = Depends(get_db),
 ) -> OrderResponse:
-    """Cancel a caller-owned order when still in PLACED, ACCEPTED, or PREPARING."""
+    """Step 2 of 2: cancel a caller-owned order with its cancellation token.
+
+    Allowed only in PLACED, ACCEPTED or PREPARING. Without a valid token for this user
+    and this order, nothing is cancelled (428 CANCELLATION_CONFIRMATION_REQUIRED).
+    """
     try:
         return cancel_order(
             session,
             current_user,
             order_id,
+            cancellation_token=payload.cancellation_token,
             reason=payload.reason,
             settings=get_settings(),
         )

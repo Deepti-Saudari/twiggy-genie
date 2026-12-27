@@ -499,6 +499,40 @@ class OrderConfirmation(Base):
     order: Mapped["Order | None"] = relationship(back_populates="confirmation")
 
 
+class OrderCancellationConsent(Base):
+    """Expiring, single-use token proving the user agreed to cancel one specific order.
+
+    Issued only on explicit request (``POST /api/orders/{id}/cancel-consent`` or the
+    ``cancel_order`` MCP tool with ``request_consent_token=true``) and bound to the
+    owner and the exact order. Consumed atomically together with the cancellation:
+    ``UPDATE order_cancellation_consents SET status='consumed' WHERE token=? AND
+    user_id=? AND order_id=? AND status='pending' AND expires_at > ?``.
+    """
+
+    __tablename__ = "order_cancellation_consents"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'consumed', 'expired', 'invalidated')",
+            name="cancel_consent_status_enum",
+        ),
+        Index("ix_cancel_consents_user_order", "user_id", "order_id", "status"),
+    )
+
+    token: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    order_id: Mapped[str] = mapped_column(
+        String(20), ForeignKey("orders.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+
+
 class Conversation(Base):
     """Multi-turn chat conversation scoped to a single user."""
 

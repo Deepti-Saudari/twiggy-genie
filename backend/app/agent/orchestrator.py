@@ -28,6 +28,7 @@ from backend.app.agent.chat_schemas import (
     ConversationSummaryResponse,
     MessageResponse,
 )
+from backend.app.agent.cancellation import guard_cancel_order, last_assistant_text
 from backend.app.agent.confirmation import (
     classify_user_confirmation,
     extract_latest_pending_preview,
@@ -151,12 +152,24 @@ def _guard_agent_tool_call(
     pending_preview,
     preview_called_this_turn: bool,
     placed_this_turn: bool,
+    previous_assistant_text: str | None = None,
+    cancelled_this_turn: bool = False,
+    issued_cancellation_tokens: set[str] | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(error_code, message)`` if the LLM call must be blocked."""
     if tool_name not in allowed_tool_names:
         return (
             "UNKNOWN_TOOL",
             f"Tool '{tool_name}' is not available on this MCP server.",
+        )
+
+    if tool_name == "cancel_order":
+        return guard_cancel_order(
+            arguments=arguments,
+            user_message=user_message,
+            previous_assistant_text=previous_assistant_text,
+            cancelled_this_turn=cancelled_this_turn,
+            issued_tokens=issued_cancellation_tokens or set(),
         )
 
     if tool_name == "preview_order" and bool(arguments.get("acknowledge_budget_overage")):
@@ -371,6 +384,7 @@ async def run_agent_turn(
         session, conv.id, limit=settings.agent_max_history_messages
     )
     pending_preview = extract_latest_pending_preview(recent_history)
+    previous_assistant_text = last_assistant_text(recent_history)
     llm_messages = _build_llm_history(recent_history, message)
 
     # Persist the incoming user turn (redacted).
@@ -422,6 +436,8 @@ async def run_agent_turn(
     usage = {"llm_calls": 0, "input_tokens": 0, "output_tokens": 0, "usage_reported": False}
     preview_called_this_turn = False
     placed_this_turn = False
+    cancelled_this_turn = False
+    issued_cancellation_tokens: set[str] = set()
     final_text = ""
 
     try:
@@ -499,6 +515,9 @@ async def run_agent_turn(
                     pending_preview=pending_preview,
                     preview_called_this_turn=preview_called_this_turn,
                     placed_this_turn=placed_this_turn,
+                    previous_assistant_text=previous_assistant_text,
+                    cancelled_this_turn=cancelled_this_turn,
+                    issued_cancellation_tokens=issued_cancellation_tokens,
                 )
                 if guard_failure is not None:
                     err_code, err_msg = guard_failure
@@ -630,6 +649,9 @@ async def run_agent_turn(
                             pending_preview=pending_preview,
                             preview_called_this_turn=preview_called_this_turn,
                             placed_this_turn=placed_this_turn,
+                            previous_assistant_text=previous_assistant_text,
+                            cancelled_this_turn=cancelled_this_turn,
+                            issued_cancellation_tokens=issued_cancellation_tokens,
                         )
 
                         if guard_failure is not None:
@@ -654,6 +676,12 @@ async def run_agent_turn(
                                     yield _make_sse_event(
                                         "cart_updated", tool_result.data
                                     )
+                                elif call.name == "cancel_order":
+                                    issued = tool_result.data.get("cancellation_token")
+                                    if isinstance(issued, str) and issued:
+                                        issued_cancellation_tokens.add(issued)
+                                    if tool_result.data.get("status") == "CANCELLED":
+                                        cancelled_this_turn = True
                                 elif call.name == "place_order":
                                     placed_this_turn = True
                                     pending_preview = None

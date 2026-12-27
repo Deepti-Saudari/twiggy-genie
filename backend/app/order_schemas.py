@@ -37,7 +37,22 @@ class CancelOrderRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Required by the service: a token from POST /api/orders/{order_id}/cancel-consent.
+    # Optional here only so a missing token returns a structured
+    # CANCELLATION_CONFIRMATION_REQUIRED error instead of a generic validation error.
+    cancellation_token: str | None = Field(default=None, max_length=64)
     reason: str | None = Field(default=None, max_length=300)
+
+
+class CancellationConsentResponse(BaseModel):
+    """Single-use token bound to the caller and one order; required to cancel it."""
+
+    cancellation_token: str
+    order_id: str
+    order_status: str
+    expires_at: datetime
+    expires_in_seconds: int
+    message: str
 
 
 class OrderPreviewItemResponse(BaseModel):

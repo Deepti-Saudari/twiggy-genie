@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     auth_token_ttl_seconds: int = 604800  # 7 days
     eval_token_ttl_seconds: int = 3600  # 1 hour
     confirmation_ttl_seconds: int = 300
+    # Single-use token proving the user explicitly agreed to cancel one specific order.
+    cancellation_consent_ttl_seconds: int = 120
     high_value_threshold_inr: int = 2000
     enforce_open_hours: bool = False
     strict_budget_enforcement: bool = False
@@ -121,6 +123,7 @@ class Settings(BaseSettings):
         "auth_token_ttl_seconds",
         "eval_token_ttl_seconds",
         "confirmation_ttl_seconds",
+        "cancellation_consent_ttl_seconds",
         "high_value_threshold_inr",
         "agent_max_steps",
         "agent_max_history_messages",

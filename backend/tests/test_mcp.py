@@ -127,6 +127,10 @@ def test_mcp_tool_count_names_and_schemas():
     assert "dish_id" in tools["add_to_cart"].parameters.get("required", [])
     assert "order_id" in tools["track_order"].parameters.get("required", [])
     assert "order_id" in tools["cancel_order"].parameters.get("required", [])
+    # cancel_order keeps its name; the consent handshake is part of its contract.
+    cancel_props = tools["cancel_order"].parameters["properties"]
+    assert {"cancellation_token", "request_consent_token"} <= set(cancel_props)
+    assert "request_consent_token=true" in tools["cancel_order"].description
 
 
 @pytest.mark.asyncio
@@ -415,15 +419,58 @@ async def test_live_mcp_full_ordering_flow_guardrails_and_user_isolation(live_se
             assert track_b.isError is True
             assert "ORDER_NOT_FOUND" in track_b.content[0].text
 
-            # Cancel order (Bob blocked; Alice succeeds!)
+            # Cancel order: two-step, server-enforced consent handshake.
+            # (a) A direct call without a token cancels nothing.
+            no_token = await alice_session.call_tool(
+                "cancel_order", {"order_id": order_id, "reason": "E2E test done"}
+            )
+            assert no_token.isError is True
+            assert "CANCELLATION_CONFIRMATION_REQUIRED" in no_token.content[0].text
+            track_still = await alice_session.call_tool("track_order", {"order_id": order_id})
+            assert _extract_tool_json(track_still)["status"] == "PLACED"
+
+            # (b) Bob can neither get a token for nor cancel Alice's order.
             cancel_b = await bob_session.call_tool("cancel_order", {"order_id": order_id})
             assert cancel_b.isError is True
+            consent_b = await bob_session.call_tool(
+                "cancel_order", {"order_id": order_id, "request_consent_token": True}
+            )
+            assert consent_b.isError is True
+            assert "ORDER_NOT_FOUND" in consent_b.content[0].text
 
+            # (c) Step 1 issues a token and cancels nothing; forged tokens are rejected.
+            consent_a = await alice_session.call_tool(
+                "cancel_order", {"order_id": order_id, "request_consent_token": True}
+            )
+            assert consent_a.isError is False
+            token = _extract_tool_json(consent_a)["cancellation_token"]
+            assert token.startswith("cxl_")
+            track_still = await alice_session.call_tool("track_order", {"order_id": order_id})
+            assert _extract_tool_json(track_still)["status"] == "PLACED"
+            forged = await alice_session.call_tool(
+                "cancel_order", {"order_id": order_id, "cancellation_token": "cxl_forged"}
+            )
+            assert forged.isError is True
+            assert "CANCELLATION_TOKEN_INVALID" in forged.content[0].text
+
+            # (d) Bob holding Alice's token still cannot cancel her order.
+            stolen = await bob_session.call_tool(
+                "cancel_order", {"order_id": order_id, "cancellation_token": token}
+            )
+            assert stolen.isError is True
+
+            # (e) Step 2 cancels exactly once; reuse is rejected.
             cancel_a = await alice_session.call_tool(
-                "cancel_order", {"order_id": order_id, "reason": "E2E test done"}
+                "cancel_order",
+                {"order_id": order_id, "cancellation_token": token, "reason": "E2E test done"},
             )
             assert cancel_a.isError is False
             assert _extract_tool_json(cancel_a)["status"] == "CANCELLED"
+            reused = await alice_session.call_tool(
+                "cancel_order", {"order_id": order_id, "cancellation_token": token}
+            )
+            assert reused.isError is True
+            assert "NOT_CANCELLABLE" in reused.content[0].text
     finally:
         await alice_http.aclose()
         await bob_http.aclose()

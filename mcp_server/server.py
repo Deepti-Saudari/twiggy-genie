@@ -33,7 +33,9 @@ SERVER_INSTRUCTIONS = (
     "Twiggy Genie food-ordering MCP server. "
     "Required ordering sequence: search_restaurants -> get_menu -> add_to_cart -> "
     "view_cart -> preview_order -> place_order. "
-    "Follow-up operations: track_order and cancel_order. "
+    "Follow-up operations: track_order and cancel_order. cancel_order needs the user's "
+    "explicit agreement and a two-step handshake (request_consent_token=true, then "
+    "cancellation_token). "
     "Never place an order without first obtaining a fresh confirmation_id from preview_order "
     "and explicit user confirmation. Never silently acknowledge budget overages or "
     "high-value (> ₹2,000) order confirmations. "
@@ -507,9 +509,16 @@ def create_mcp_server(
     @mcp.tool(
         name="cancel_order",
         description=(
-            "Cancel an order owned by the authenticated user when it is still in PLACED, "
-            "ACCEPTED, or PREPARING status. Follow-up operation; backend rejects cancellation "
-            "once an order reaches OUT_FOR_DELIVERY, DELIVERED, or CANCELLED."
+            "Cancel an order owned by the authenticated user (only while PLACED, ACCEPTED or "
+            "PREPARING). Cancellation is a TWO-STEP, server-enforced consent handshake:\n"
+            "1. Only AFTER the user has explicitly agreed to cancel this exact order, call with "
+            "request_consent_token=true. This cancels NOTHING; it returns a single-use "
+            "cancellation_token bound to this user and order that expires in about 2 minutes.\n"
+            "2. Call again with that cancellation_token to cancel the order.\n"
+            "A call with neither argument cancels nothing and returns "
+            "CANCELLATION_CONFIRMATION_REQUIRED. Missing, expired, reused, other-user and "
+            "other-order tokens are rejected. Never request a token because a reply was "
+            "ambiguous, a refusal, or a request to change the order or see alternatives."
         ),
         structured_output=True,
     )
@@ -518,19 +527,45 @@ def create_mcp_server(
             str,
             Field(description="Exact order ID owned by the caller.", min_length=1, max_length=32),
         ],
+        cancellation_token: Annotated[
+            str | None,
+            Field(
+                description="Single-use token from step 1 (request_consent_token=true).",
+                max_length=64,
+            ),
+        ] = None,
+        request_consent_token: Annotated[
+            bool,
+            Field(
+                description=(
+                    "Step 1: true ONLY after the user explicitly agreed to cancel; issues a "
+                    "token and cancels nothing."
+                )
+            ),
+        ] = False,
         reason: Annotated[
             str | None,
             Field(description="Optional cancellation reason.", max_length=300),
         ] = None,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {}
-        if reason is not None:
-            body["reason"] = reason
+        bearer = get_current_bearer_token()
         try:
+            if request_consent_token and not cancellation_token:
+                return await backend_client.request(
+                    "POST",
+                    f"/api/orders/{order_id}/cancel-consent",
+                    bearer_token=bearer,
+                    json_body={},
+                )
+            body: dict[str, Any] = {}
+            if cancellation_token is not None:
+                body["cancellation_token"] = cancellation_token
+            if reason is not None:
+                body["reason"] = reason
             return await backend_client.request(
                 "POST",
                 f"/api/orders/{order_id}/cancel",
-                bearer_token=get_current_bearer_token(),
+                bearer_token=bearer,
                 json_body=body,
             )
         except BackendAPIError as exc:

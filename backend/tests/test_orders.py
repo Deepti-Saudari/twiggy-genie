@@ -33,6 +33,7 @@ from backend.app.seed import seed_database
 from backend.app.services.orders import (
     OrderServiceError,
     cancel_order,
+    issue_cancellation_consent,
     get_order,
     place_order,
     preview_order,
@@ -510,10 +511,12 @@ def test_cancellation_allowed_and_disallowed_states(
         assert current.status == expected_status
 
         if can_cancel:
+            consent = issue_cancellation_consent(session, user, oid, settings=settings, now=check_now)
             cancelled = cancel_order(
                 session,
                 user,
                 oid,
+                cancellation_token=consent.cancellation_token,
                 reason="Changed mind",
                 settings=settings,
                 now=check_now,
@@ -537,6 +540,7 @@ def test_cancellation_allowed_and_disallowed_states(
                     session,
                     user,
                     oid,
+                    cancellation_token=consent.cancellation_token,
                     reason="Second try",
                     settings=settings,
                     now=check_now,
@@ -549,6 +553,7 @@ def test_cancellation_allowed_and_disallowed_states(
                     session,
                     user,
                     oid,
+                    cancellation_token=None,
                     reason="Too late",
                     settings=settings,
                     now=check_now,
@@ -561,3 +566,237 @@ def test_cancellation_allowed_and_disallowed_states(
                 evt["stage"] == expected_status and evt["completed"] is True
                 for evt in latest_order["timeline"]
             )
+
+
+# ---------------------------------------------------------------------------
+# Server-enforced, two-step cancellation consent (REST and service level).
+# ---------------------------------------------------------------------------
+
+
+def _place_via_rest(client: TestClient, headers: dict[str, str], dish_id: str = "D0001") -> str:
+    _add_to_cart(client, headers, dish_id, 1)
+    prev = client.post("/api/orders/preview", json={"acknowledge_budget_overage": True}, headers=headers)
+    assert prev.status_code == 200, prev.text
+    placed = client.post(
+        "/api/orders", json={"confirmation_id": prev.json()["confirmation_id"]}, headers=headers
+    )
+    assert placed.status_code == 201, placed.text
+    return placed.json()["order_id"]
+
+
+def _status(client: TestClient, headers: dict[str, str], oid: str) -> str:
+    return client.get(f"/api/orders/{oid}", headers=headers).json()["status"]
+
+
+def _consent(client: TestClient, headers: dict[str, str], oid: str):
+    return client.post(f"/api/orders/{oid}/cancel-consent", headers=headers)
+
+
+def test_rest_cancel_without_token_is_rejected_and_cancels_nothing(order_env):
+    client, factory = order_env
+    h, _ = _create_user(client)
+    oid = _place_via_rest(client, h)
+    for body in ({}, {"reason": "changed my mind"}, {"cancellation_token": ""}, {"cancellation_token": "   "}):
+        res = client.post(f"/api/orders/{oid}/cancel", json=body, headers=h)
+        assert res.status_code == 428, (body, res.text)
+        detail = res.json()["detail"]
+        assert detail["error_code"] == "CANCELLATION_CONFIRMATION_REQUIRED"
+        assert detail["details"]["cancelled"] is False
+    # A missing body is rejected the same way.
+    assert client.post(f"/api/orders/{oid}/cancel", headers=h).status_code == 428
+    assert _status(client, h, oid) == "PLACED"
+    # Forged token
+    forged = client.post(f"/api/orders/{oid}/cancel", json={"cancellation_token": "cxl_forged"}, headers=h)
+    assert forged.status_code == 403
+    assert forged.json()["detail"]["error_code"] == "CANCELLATION_TOKEN_INVALID"
+    assert _status(client, h, oid) == "PLACED"
+
+
+def test_valid_token_cancels_the_intended_order_exactly_once(order_env):
+    client, factory = order_env
+    h, user_id = _create_user(client)
+    oid = _place_via_rest(client, h)
+
+    issued = _consent(client, h, oid)
+    assert issued.status_code == 201, issued.text
+    body = issued.json()
+    token = body["cancellation_token"]
+    assert token.startswith("cxl_") and body["order_id"] == oid and body["order_status"] == "PLACED"
+    assert 0 < body["expires_in_seconds"] <= 300
+    # Issuing a token cancels nothing.
+    assert _status(client, h, oid) == "PLACED"
+
+    ok = client.post(f"/api/orders/{oid}/cancel", json={"cancellation_token": token, "reason": "x"}, headers=h)
+    assert ok.status_code == 200, ok.text
+    assert ok.json()["status"] == "CANCELLED"
+
+    # Reuse is rejected (the order is now terminal, so it is reported as NOT_CANCELLABLE).
+    again = client.post(f"/api/orders/{oid}/cancel", json={"cancellation_token": token}, headers=h)
+    assert again.status_code == 409
+    assert again.json()["detail"]["error_code"] == "NOT_CANCELLABLE"
+    # No token is issued for an order that can no longer be cancelled.
+    assert _consent(client, h, oid).status_code == 409
+
+    with session_scope(factory) as session:
+        from backend.app.models import OrderCancellationConsent
+
+        row = session.get(OrderCancellationConsent, token)
+        assert row.status == "consumed" and row.user_id == user_id and row.order_id == oid
+
+
+def test_token_is_bound_to_user_and_exact_order(order_env):
+    client, _ = order_env
+    alice_h, _ = _create_user(client)
+    bob_h, _ = _create_user(client)
+    a1 = _place_via_rest(client, alice_h, "D0001")
+    a2 = _place_via_rest(client, alice_h, "D0001")
+    b1 = _place_via_rest(client, bob_h, "D0001")
+
+    a1_token = _consent(client, alice_h, a1).json()["cancellation_token"]
+
+    # Wrong order (same user): token for a1 cannot cancel a2.
+    wrong = client.post(f"/api/orders/{a2}/cancel", json={"cancellation_token": a1_token}, headers=alice_h)
+    assert wrong.status_code == 403
+    assert wrong.json()["detail"]["error_code"] == "CANCELLATION_TOKEN_WRONG_ORDER"
+
+    # Cross-user: Bob cannot use Alice's token on Alice's order (not his order -> 404) ...
+    assert client.post(f"/api/orders/{a1}/cancel", json={"cancellation_token": a1_token}, headers=bob_h).status_code == 404
+    # ... nor on his own order, and cannot request a token for Alice's order.
+    cross = client.post(f"/api/orders/{b1}/cancel", json={"cancellation_token": a1_token}, headers=bob_h)
+    assert cross.status_code == 403
+    assert cross.json()["detail"]["error_code"] == "CANCELLATION_TOKEN_INVALID"
+    assert _consent(client, bob_h, a1).status_code == 404
+
+    for oid, h in ((a1, alice_h), (a2, alice_h), (b1, bob_h)):
+        assert _status(client, h, oid) == "PLACED"
+
+    # The rejected attempts did not spend the token: the intended order still cancels.
+    ok = client.post(f"/api/orders/{a1}/cancel", json={"cancellation_token": a1_token}, headers=alice_h)
+    assert ok.status_code == 200 and ok.json()["status"] == "CANCELLED"
+    assert _status(client, alice_h, a2) == "PLACED"
+
+
+def test_expired_and_superseded_tokens_are_rejected(order_env):
+    client, factory = order_env
+    h, user_id = _create_user(client)
+    settings = Settings(_env_file=None, cancellation_consent_ttl_seconds=60)
+    oid = _place_via_rest(client, h)
+    t0 = utcnow()
+    with session_scope(factory) as session:
+        user = session.get(User, user_id)
+        old = issue_cancellation_consent(session, user, oid, settings=settings, now=t0)
+        assert old.expires_in_seconds == 60
+        with pytest.raises(OrderServiceError) as exc:
+            cancel_order(
+                session, user, oid, cancellation_token=old.cancellation_token, reason=None,
+                settings=settings, now=t0 + timedelta(seconds=61),
+            )
+        assert exc.value.error_code == "CANCELLATION_TOKEN_EXPIRED"
+
+        first = issue_cancellation_consent(session, user, oid, settings=settings, now=t0 + timedelta(seconds=62))
+        second = issue_cancellation_consent(session, user, oid, settings=settings, now=t0 + timedelta(seconds=63))
+        with pytest.raises(OrderServiceError) as exc:
+            cancel_order(
+                session, user, oid, cancellation_token=first.cancellation_token, reason=None,
+                settings=settings, now=t0 + timedelta(seconds=64),
+            )
+        assert exc.value.error_code == "CANCELLATION_TOKEN_INVALID"  # superseded by `second`
+        assert get_order(session, user, oid, settings=settings, now=t0 + timedelta(seconds=64)).status != "CANCELLED"
+        done = cancel_order(
+            session, user, oid, cancellation_token=second.cancellation_token, reason=None,
+            settings=settings, now=t0 + timedelta(seconds=65),
+        )
+        assert done.status == "CANCELLED"
+
+
+def test_default_consent_ttl_is_two_minutes_and_enforced_at_the_boundary(order_env):
+    client, factory = order_env
+    h, user_id = _create_user(client)
+    settings = Settings(_env_file=None)
+    assert settings.cancellation_consent_ttl_seconds == 120
+    oid = _place_via_rest(client, h)
+    t0 = utcnow()
+    with session_scope(factory) as session:
+        user = session.get(User, user_id)
+        late = issue_cancellation_consent(session, user, oid, settings=settings, now=t0)
+        assert late.expires_in_seconds == 120
+        with pytest.raises(OrderServiceError) as exc:
+            cancel_order(
+                session, user, oid, cancellation_token=late.cancellation_token, reason=None,
+                settings=settings, now=t0 + timedelta(seconds=120),
+            )
+        assert exc.value.error_code == "CANCELLATION_TOKEN_EXPIRED"
+        assert exc.value.http_status == 410
+        # An expired token stays dead even if a clock-skewed caller retries "earlier".
+        with pytest.raises(OrderServiceError) as exc:
+            cancel_order(
+                session, user, oid, cancellation_token=late.cancellation_token, reason=None,
+                settings=settings, now=t0 + timedelta(seconds=10),
+            )
+        assert exc.value.error_code == "CANCELLATION_TOKEN_EXPIRED"
+        assert get_order(session, user, oid, settings=settings, now=t0).status != "CANCELLED"
+
+        t1 = t0 + timedelta(seconds=1)
+        fresh = issue_cancellation_consent(session, user, oid, settings=settings, now=t1)
+        done = cancel_order(
+            session, user, oid, cancellation_token=fresh.cancellation_token, reason=None,
+            settings=settings, now=t1 + timedelta(seconds=119),
+        )
+        assert done.status == "CANCELLED"
+
+
+def test_concurrent_cancellations_with_one_token_cancel_exactly_once(order_env):
+    client, factory = order_env
+    h, user_id = _create_user(client)
+    oid = _place_via_rest(client, h)
+    token = _consent(client, h, oid).json()["cancellation_token"]
+    settings = Settings(_env_file=None)
+
+    def attempt_cancel() -> str:
+        session = factory()
+        try:
+            user = session.get(User, user_id)
+            result = cancel_order(
+                session, user, oid, cancellation_token=token, reason=None, settings=settings
+            )
+            return f"OK:{result.status}"
+        except OrderServiceError as exc:
+            return f"ERR:{exc.error_code}"
+        finally:
+            session.close()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(lambda _: attempt_cancel(), range(4)))
+
+    assert outcomes.count("OK:CANCELLED") == 1, outcomes
+    assert all(
+        o in ("OK:CANCELLED", "ERR:CANCELLATION_TOKEN_ALREADY_USED", "ERR:NOT_CANCELLABLE") for o in outcomes
+    ), outcomes
+    with session_scope(factory) as session:
+        from backend.app.models import AuditLog, OrderCancellationConsent
+
+        assert session.get(OrderCancellationConsent, token).status == "consumed"
+        allowed = session.scalars(
+            select(AuditLog).where(AuditLog.action == "order.cancel", AuditLog.outcome == "allow")
+        ).all()
+        assert len(allowed) == 1
+
+
+def test_consent_tokens_are_not_issued_for_terminal_orders(order_env):
+    client, factory = order_env
+    h, user_id = _create_user(client)
+    oid = _place_via_rest(client, h)
+    settings = Settings(_env_file=None, accept_delay_sec=1, prep_start_sec=2, dispatch_sec=3, deliver_sec=4)
+    with session_scope(factory) as session:
+        user = session.get(User, user_id)
+        with pytest.raises(OrderServiceError) as exc:
+            issue_cancellation_consent(
+                session, user, oid, settings=settings, now=utcnow() + timedelta(minutes=10)
+            )
+        assert exc.value.error_code == "NOT_CANCELLABLE"
+        assert exc.value.details["status"] == "DELIVERED"
+        from backend.app.models import OrderCancellationConsent
+
+        assert session.scalars(
+            select(OrderCancellationConsent).where(OrderCancellationConsent.order_id == oid)
+        ).all() == []

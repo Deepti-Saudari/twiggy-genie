@@ -34,12 +34,14 @@ from backend.app.models import (
     CartItem,
     Dish,
     Order,
+    OrderCancellationConsent,
     OrderConfirmation,
     OrderItem,
     Restaurant,
     User,
 )
 from backend.app.order_schemas import (
+    CancellationConsentResponse,
     OrderItemResponse,
     OrderListResponse,
     OrderPreviewItemResponse,
@@ -808,40 +810,190 @@ def get_order(
     return _serialize_order(order)
 
 
+def _raise_not_cancellable(session: Session, user: User, order: Order, action: str) -> None:
+    _record_order_audit(
+        session,
+        user_id=user.id,
+        action=action,
+        outcome="block",
+        reason="NOT_CANCELLABLE",
+        metadata={"order_id": order.id, "status": order.status},
+    )
+    session.commit()
+    latest_snapshot = _serialize_order(order).model_dump(mode="json")
+    raise OrderServiceError(
+        error_code="NOT_CANCELLABLE",
+        message=f"Order cannot be cancelled while in status '{order.status}'.",
+        http_status=409,
+        details={"order_id": order.id, "status": order.status, "order": latest_snapshot},
+    )
+
+
+def issue_cancellation_consent(
+    session: Session,
+    user: User,
+    order_id: str,
+    *,
+    settings: Settings,
+    now: datetime | None = None,
+) -> CancellationConsentResponse:
+    """Issue a short-lived, single-use token for cancelling one of the caller's orders.
+
+    Call this only after the user has explicitly agreed to cancel. Any earlier pending
+    token for the same user and order is invalidated, so at most one is usable.
+    No token is issued for another user's order (404) or an uncancellable order (409).
+    """
+    current_now = ensure_utc(now) if now is not None else utcnow()
+    order = _load_order_with_relations(session, order_id, user.id)
+    advance_order_lifecycle(session, order, settings=settings, now=current_now)
+    if order.status not in CANCELLABLE_STATES:
+        _raise_not_cancellable(session, user, order, "order.cancel_consent")
+
+    session.execute(
+        update(OrderCancellationConsent)
+        .where(
+            OrderCancellationConsent.user_id == user.id,
+            OrderCancellationConsent.order_id == order.id,
+            OrderCancellationConsent.status == "pending",
+        )
+        .values(status="invalidated")
+        .execution_options(synchronize_session=False)
+    )
+    token = f"cxl_{secrets.token_urlsafe(24)}"
+    ttl = settings.cancellation_consent_ttl_seconds
+    expires_at = current_now + timedelta(seconds=ttl)
+    session.add(
+        OrderCancellationConsent(
+            token=token,
+            user_id=user.id,
+            order_id=order.id,
+            status="pending",
+            expires_at=expires_at,
+            created_at=current_now,
+        )
+    )
+    _record_order_audit(
+        session,
+        user_id=user.id,
+        action="order.cancel_consent",
+        outcome="allow",
+        metadata={"order_id": order.id},
+    )
+    session.commit()
+    return CancellationConsentResponse(
+        cancellation_token=token,
+        order_id=order.id,
+        order_status=order.status,
+        expires_at=expires_at,
+        expires_in_seconds=ttl,
+        message=(
+            f"Cancellation of {order.id} is NOT done yet. Submit this single-use token to "
+            f"cancel it within {ttl} seconds."
+        ),
+    )
+
+
 def cancel_order(
     session: Session,
     user: User,
     order_id: str,
     *,
+    cancellation_token: str | None,
     reason: str | None,
     settings: Settings,
     now: datetime | None = None,
 ) -> OrderResponse:
-    """Atomically cancel an owner's order if it is in PLACED, ACCEPTED, or PREPARING."""
+    """Atomically cancel an owner's order in PLACED, ACCEPTED or PREPARING.
+
+    Requires a valid cancellation token from ``issue_cancellation_consent`` that is
+    bound to this user and this exact order, unexpired and unused. The token is
+    consumed in the same transaction as the status change.
+    """
     current_now = ensure_utc(now) if now is not None else utcnow()
     order = _load_order_with_relations(session, order_id, user.id)
     advance_order_lifecycle(session, order, settings=settings, now=current_now)
 
-    if order.status not in CANCELLABLE_STATES:
+    def _block(code: str, message: str, http_status: int) -> OrderServiceError:
         _record_order_audit(
             session,
             user_id=user.id,
             action="order.cancel",
             outcome="block",
-            reason="NOT_CANCELLABLE",
-            metadata={"order_id": order.id, "status": order.status},
+            reason=code,
+            metadata={"order_id": order.id},
         )
         session.commit()
-        latest_snapshot = _serialize_order(order).model_dump(mode="json")
+        return OrderServiceError(
+            error_code=code,
+            message=message,
+            http_status=http_status,
+            details={"order_id": order.id, "status": order.status, "cancelled": False},
+        )
+
+    # An order that can no longer be cancelled is reported as such first: nothing
+    # changes, and the caller gets the authoritative snapshot to explain why.
+    if order.status not in CANCELLABLE_STATES:
+        _raise_not_cancellable(session, user, order, "order.cancel")
+
+    cleaned_token = (cancellation_token or "").strip()
+    if not cleaned_token:
+        raise _block(
+            "CANCELLATION_CONFIRMATION_REQUIRED",
+            f"Order {order.id} was NOT cancelled. Cancelling needs the user's explicit "
+            "consent: after the user agrees, request a cancellation token "
+            f"(POST /api/orders/{order.id}/cancel-consent, or cancel_order with "
+            "request_consent_token=true) and submit it with this request.",
+            428,
+        )
+
+    consent = session.scalar(
+        select(OrderCancellationConsent).where(OrderCancellationConsent.token == cleaned_token)
+    )
+    if consent is None or consent.user_id != user.id:
+        raise _block("CANCELLATION_TOKEN_INVALID", "Invalid or unauthorized cancellation token.", 403)
+    if consent.order_id != order.id:
+        raise _block(
+            "CANCELLATION_TOKEN_WRONG_ORDER",
+            "This cancellation token was issued for a different order.",
+            403,
+        )
+    if consent.status == "consumed":
+        raise _block("CANCELLATION_TOKEN_ALREADY_USED", "This cancellation token has already been used.", 409)
+    if consent.status == "invalidated":
+        raise _block(
+            "CANCELLATION_TOKEN_INVALID",
+            "This cancellation token was replaced by a newer one.",
+            409,
+        )
+    if consent.status == "expired" or ensure_utc(consent.expires_at) <= current_now:
+        if consent.status == "pending":
+            consent.status = "expired"
+        raise _block(
+            "CANCELLATION_TOKEN_EXPIRED",
+            "This cancellation token has expired. Ask the user again before requesting a new one.",
+            410,
+        )
+
+    # Single-use claim and status change in one transaction; any failure rolls both back.
+    claim = session.execute(
+        update(OrderCancellationConsent)
+        .where(
+            OrderCancellationConsent.token == cleaned_token,
+            OrderCancellationConsent.user_id == user.id,
+            OrderCancellationConsent.order_id == order.id,
+            OrderCancellationConsent.status == "pending",
+            OrderCancellationConsent.expires_at > current_now,
+        )
+        .values(status="consumed", consumed_at=current_now)
+        .execution_options(synchronize_session=False)
+    )
+    if claim.rowcount != 1:
+        session.rollback()
         raise OrderServiceError(
-            error_code="NOT_CANCELLABLE",
-            message=f"Order cannot be cancelled while in status '{order.status}'.",
+            error_code="CANCELLATION_TOKEN_ALREADY_USED",
+            message="This cancellation token is no longer available.",
             http_status=409,
-            details={
-                "order_id": order.id,
-                "status": order.status,
-                "order": latest_snapshot,
-            },
+            details={"order_id": order_id, "cancelled": False},
         )
 
     cleaned_reason = reason.strip() if reason and reason.strip() else None

@@ -57,10 +57,12 @@ def main() -> int:
         os.environ["CORS_ORIGINS"] = "http://127.0.0.1:3000,http://localhost:3000"
         os.environ["LLM_PROVIDER"] = "none"
         # Short simulated lifecycle so live-tracking (G3) pushes are observable in-browser.
+        # Dispatch (the end of the cancellable window) is kept well past the ~20 s a voice
+        # cancellation journey needs, so slow machines don't race the lifecycle timer.
         os.environ.setdefault("ACCEPT_DELAY_SEC", "8")
         os.environ.setdefault("PREP_START_SEC", "12")
-        os.environ.setdefault("DISPATCH_SEC", "16")
-        os.environ.setdefault("DELIVER_SEC", "20")
+        os.environ.setdefault("DISPATCH_SEC", "90")
+        os.environ.setdefault("DELIVER_SEC", "120")
         os.environ["WEATHER_ENABLED"] = "false"
 
         from backend.app.agent.mcp_bridge import DiscoveredMCPTool
@@ -119,6 +121,55 @@ def main() -> int:
                 stage = self._state["stage"]
                 self._state["stage"] += 1
 
+                # Simulates the production incident: an eager model calls track_order AND
+                # cancel_order as soon as the user mentions changing a placed order. The
+                # backend cancellation-consent gate must block the cancel until consent.
+                import re as _re
+
+                known_orders = [
+                    oid
+                    for m in messages
+                    if m.role in ("user", "assistant")
+                    for oid in _re.findall(r"ORD-[A-Za-z0-9]+", m.content or "")
+                ]
+                normalized = latest.strip().rstrip(".!?")
+                if known_orders and (
+                    "change my order" in latest or normalized in ("maybe", "yes cancel it", "yes, cancel it")
+                ):
+                    oid = known_orders[-1]
+                    if stage == 0:
+                        # Eagerly asks the server for a cancellation token (handshake step 1).
+                        return LLMResponse(
+                            tool_calls=[
+                                LLMToolCall("e2e_track_c", "track_order", {"order_id": oid}),
+                                LLMToolCall(
+                                    "e2e_eager_consent",
+                                    "cancel_order",
+                                    {"order_id": oid, "request_consent_token": True},
+                                ),
+                            ]
+                        )
+                    cancelled = _extract_last_tool_payload(messages, "cancel_order") or {}
+                    if stage == 1 and cancelled.get("cancellation_token"):
+                        # Step 2: spend the token issued in this turn.
+                        return LLMResponse(
+                            tool_calls=[
+                                LLMToolCall(
+                                    "e2e_cancel_with_token",
+                                    "cancel_order",
+                                    {"order_id": oid, "cancellation_token": cancelled["cancellation_token"]},
+                                )
+                            ]
+                        )
+                    if cancelled.get("status") == "CANCELLED":
+                        return LLMResponse(text=f"Order {oid} has been cancelled.")
+                    return LLMResponse(
+                        text=(
+                            f"Your order {oid} has been placed and can't be edited. "
+                            "Would you like me to cancel your current order?"
+                        )
+                    )
+
                 if latest.startswith("cancel my order"):
                     import re as _re
 
@@ -126,10 +177,28 @@ def main() -> int:
                     if stage == 0 and match:
                         return LLMResponse(
                             tool_calls=[
-                                LLMToolCall("e2e_cancel", "cancel_order", {"order_id": match.group(1), "reason": "Changed my mind"})
+                                LLMToolCall(
+                                    "e2e_cancel_consent",
+                                    "cancel_order",
+                                    {"order_id": match.group(1), "request_consent_token": True},
+                                )
                             ]
                         )
                     cancelled = _extract_last_tool_payload(messages, "cancel_order") or {}
+                    if stage == 1 and match and cancelled.get("cancellation_token"):
+                        return LLMResponse(
+                            tool_calls=[
+                                LLMToolCall(
+                                    "e2e_cancel",
+                                    "cancel_order",
+                                    {
+                                        "order_id": match.group(1),
+                                        "cancellation_token": cancelled["cancellation_token"],
+                                        "reason": "Changed my mind",
+                                    },
+                                )
+                            ]
+                        )
                     return LLMResponse(
                         text=f"Order {cancelled.get('order_id', '')} is now {cancelled.get('status', 'unchanged')}."
                     )

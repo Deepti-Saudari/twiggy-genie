@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import socket
 import threading
 import time
@@ -99,6 +100,8 @@ class ScriptedLLMProvider(LLMProvider):
         item = self._script.pop(0)
         if isinstance(item, Exception):
             raise item
+        if callable(item):  # response built from this turn's tool results (e.g. a token)
+            return item(messages)
         return item
 
 
@@ -870,7 +873,13 @@ def test_track_order_id_fast_path_auth_progression_and_terminal_state(live_agent
         assert ref2["data"]["status"] == "ACCEPTED"
 
         # 4) Terminal CANCELLED order stays CANCELLED even past deliver_sec.
-        cancel_res = http.post(f"{base_url}/api/orders/{order_id}/cancel", json={}, headers=alice_h)
+        consent = http.post(f"{base_url}/api/orders/{order_id}/cancel-consent", headers=alice_h)
+        assert consent.status_code == 201, consent.text
+        cancel_res = http.post(
+            f"{base_url}/api/orders/{order_id}/cancel",
+            json={"cancellation_token": consent.json()["cancellation_token"]},
+            headers=alice_h,
+        )
         assert cancel_res.status_code == 200
         with session_scope(factory) as db:
             ord_row = db.scalar(select(Order).where(Order.id == order_id))
@@ -1061,3 +1070,125 @@ async def test_gemini_transient_server_errors_are_retried_but_rate_limits_are_no
         await gem.generate(system_prompt="sys", messages=[LLMMessage(role="user", content="hi")], tools=[])
     assert exc_info.value.error_code == "PROVIDER_ERROR"
     assert always_down.await_count == 3
+
+
+def _latest_cancel_token(messages) -> str:
+    import re
+
+    for m in reversed(messages):
+        if m.role == "tool":
+            found = re.search(r"cxl_[A-Za-z0-9_-]+", m.content or "")
+            if found:
+                return found.group(0)
+    return "cxl_missing"
+
+
+def test_cancel_order_requires_explicit_consent_end_to_end(live_agent_env):
+    """Production incident: "Actually, I want to change my order." made the model call
+    track_order and cancel_order at once. Now the agent gate blocks BOTH handshake steps
+    (token request and token use) until the user explicitly agrees, and the server itself
+    refuses any cancel without a token (messages may be typed or voice transcripts)."""
+    base_url, factory, provider = live_agent_env
+    user = _create_eval_token(base_url, diet="veg", allergens=[])
+    h = {"Authorization": f"Bearer {user['token']}"}
+
+    def order_status(order_id):
+        with session_scope(factory) as s:
+            return s.scalar(select(Order.status).where(Order.id == order_id))
+
+    def consent_rows(order_id):
+        from backend.app.models import OrderCancellationConsent
+
+        with session_scope(factory) as s:
+            return s.scalars(
+                select(OrderCancellationConsent.status).where(OrderCancellationConsent.order_id == order_id)
+            ).all()
+
+    with httpx.Client(timeout=20.0) as http:
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("c1", "add_to_cart", {"dish_id": "D0005", "quantity": 1})]),
+            LLMResponse(tool_calls=[LLMToolCall("c2", "preview_order", {})]),
+            LLMResponse(text="Here is your preview. Shall I place it?"),
+        )
+        ev, conv = _chat(http, base_url, h, "Add one idli sambar and preview")
+        cid = next(d["confirmation_id"] for n, d in ev if n == "order_preview")
+        provider.push(
+            LLMResponse(tool_calls=[LLMToolCall("c3", "place_order", {"confirmation_id": cid})]),
+            LLMResponse(text="Your order has been placed!"),
+        )
+        ev, _ = _chat(http, base_url, h, "yes place the order", conv)
+        order_id = next(d["data"]["order_id"] for n, d in ev if n == "tool_result" and d["tool_name"] == "place_order")
+        assert order_status(order_id) == "PLACED"
+
+        def eager_turn(message, reply):
+            """The model tries the whole handshake at once: track, request a token, use it."""
+            provider.push(
+                LLMResponse(
+                    tool_calls=[
+                        LLMToolCall("t", "track_order", {"order_id": order_id}),
+                        LLMToolCall("k", "cancel_order", {"order_id": order_id, "request_consent_token": True}),
+                    ]
+                ),
+                lambda msgs: LLMResponse(
+                    tool_calls=[
+                        LLMToolCall(
+                            "x",
+                            "cancel_order",
+                            {"order_id": order_id, "cancellation_token": _latest_cancel_token(msgs)},
+                        )
+                    ]
+                ),
+                LLMResponse(text=reply),
+            )
+            ev, _ = _chat(http, base_url, h, message, conv)
+            return [d for n, d in ev if n == "tool_result" and d["tool_name"] == "cancel_order"]
+
+        offer = (
+            f"Your order {order_id} is PLACED. A placed order can't be edited, so changing it means "
+            "cancelling it and ordering again. Would you like me to cancel your current order?"
+        )
+        # 1. The reported incident: tracking runs; no token is issued and nothing is cancelled.
+        results = eager_turn("Actually, I want to change my order.", offer)
+        assert [r["data"]["error_code"] for r in results] == ["CANCEL_CONSENT_REQUIRED"] * 2
+        assert order_status(order_id) == "PLACED"
+        assert consent_rows(order_id) == []
+
+        # 2. Non-consent replies never issue or use a token (typed and voice-style).
+        for reply in ("maybe", "I want to change it", "show me alternatives", "hmm not sure"):
+            results = eager_turn(reply, offer)
+            assert all(r["is_error"] for r in results), reply
+            assert order_status(order_id) == "PLACED", reply
+        results = eager_turn("no keep it", offer)
+        assert results[0]["data"]["error_code"] == "CANCELLATION_DECLINED"
+        assert order_status(order_id) == "PLACED"
+        assert consent_rows(order_id) == []
+
+        # 3. A token from an earlier turn cannot be spent by the agent in a new turn.
+        stale = http.post(f"{base_url}/api/orders/{order_id}/cancel-consent", headers=h).json()["cancellation_token"]
+        provider.push(
+            LLMResponse(
+                tool_calls=[LLMToolCall("s", "cancel_order", {"order_id": order_id, "cancellation_token": stale})]
+            ),
+            LLMResponse(text=offer),
+        )
+        ev, _ = _chat(http, base_url, h, "Cancel my order", conv)
+        stale_res = [d for n, d in ev if n == "tool_result" and d["tool_name"] == "cancel_order"]
+        assert stale_res[0]["data"]["error_code"] == "CANCELLATION_TOKEN_NOT_FROM_THIS_TURN"
+        assert order_status(order_id) == "PLACED"
+
+        # 4. A plain "yes" right after the cancellation question runs the full handshake once.
+        results = eager_turn("yes", "Your order has been cancelled.")
+        assert [r["is_error"] for r in results] == [False, False], results
+        # The model received the real token (step 2 succeeded), but the browser-facing
+        # SSE event and the stored conversation never carry it.
+        assert results[0]["data"]["cancellation_token"] == "[REDACTED]"
+        assert results[1]["data"]["status"] == "CANCELLED"
+        assert order_status(order_id) == "CANCELLED"
+        detail = http.get(f"{base_url}/api/conversations/{conv}", headers=h)
+        assert detail.status_code == 200, detail.text
+        assert re.search(r"cxl_[A-Za-z0-9_-]{16,}", detail.text) is None
+        assert sorted(consent_rows(order_id)) == ["consumed", "invalidated"]
+
+        # 5. Cancellation is unavailable now: no token is issued.
+        results = eager_turn("Yes, cancel it", "It was already cancelled.")
+        assert results[0]["data"]["error_code"] == "NOT_CANCELLABLE"
