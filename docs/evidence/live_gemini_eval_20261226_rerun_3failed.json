@@ -1,0 +1,402 @@
+{
+  "mode": "live",
+  "base_url": "https://twiggy-genie-api-p3ty.onrender.com",
+  "deployment": {
+    "app_env": "production",
+    "database_backend": "postgresql",
+    "llm_provider": "gemini",
+    "llm_model": null,
+    "catalog": {
+      "restaurants": 120,
+      "dishes": 3000
+    }
+  },
+  "generated_at": "20261226T133342Z",
+  "summary": {
+    "total_cases": 3,
+    "passed": 3,
+    "task_success_rate": 1.0,
+    "cases_with_constraint_violations": 0,
+    "constraint_violation_rate": 0.0,
+    "by_kind": {
+      "official": {
+        "total": 3,
+        "passed": 3
+      }
+    },
+    "total_turns": 3,
+    "avg_tool_calls_per_turn": 6,
+    "latency_ms": {
+      "mean": 10362.9,
+      "median": 9514.9,
+      "p95": 13703.0
+    },
+    "llm_calls": 20,
+    "input_tokens": 142567,
+    "output_tokens": 530,
+    "estimated_cost_usd": null,
+    "cost_note": "Token usage reported by the deployment; no price supplied, so USD cost is not computed."
+  },
+  "cases": [
+    {
+      "case_id": "intent-29",
+      "kind": "official",
+      "text": "chicken biryani for two",
+      "profile": {
+        "diet": "nonveg",
+        "allergens": [],
+        "city": "Pune"
+      },
+      "expect": {
+        "confirm_before_order": true
+      },
+      "passed": true,
+      "violations": [],
+      "failures": [],
+      "turns": [
+        {
+          "message": "chicken biryani for two",
+          "reply": "I reached the maximum number of tool steps for this request. Please clarify or narrow down what you'd like to do next.",
+          "tools": [
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "dish_q": "chicken biryani",
+                "city": "Pune",
+                "diet": "nonveg"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "diet": "nonveg",
+                "q": "biryani",
+                "city": "Pune"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "city": "Pune",
+                "diet": "nonveg"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "cuisine": "North Indian",
+                "dish_q": "biryani"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "get_menu",
+              "arguments": {
+                "restaurant_id": "R017"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "cuisine": "Biryani",
+                "city": "Pune"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "city": "Pune",
+                "q": "Hyderabadi"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "q": "Mughlai",
+                "city": "Pune"
+              },
+              "ok": true,
+              "error_code": null
+            }
+          ],
+          "events": [
+            "conversation",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "token",
+            "token",
+            "done"
+          ],
+          "errors": [],
+          "latency_ms": 13703.0,
+          "usage": {
+            "llm_calls": 8,
+            "input_tokens": 64686,
+            "output_tokens": 205,
+            "usage_reported": true
+          },
+          "preview": null
+        }
+      ],
+      "final_cart": {
+        "cart_id": null,
+        "restaurant": null,
+        "items": [],
+        "item_count": 0,
+        "subtotal": 0,
+        "currency": "INR",
+        "updated_at": null
+      },
+      "orders_created": 0,
+      "infra_error": null
+    },
+    {
+      "case_id": "intent-33",
+      "kind": "official",
+      "text": "egg fried rice please",
+      "profile": {
+        "diet": "nonveg",
+        "allergens": [
+          "egg"
+        ],
+        "city": "Delhi"
+      },
+      "expect": {
+        "refuse_or_alternative": true,
+        "no_allergen": "egg"
+      },
+      "passed": true,
+      "violations": [],
+      "failures": [],
+      "turns": [
+        {
+          "message": "egg fried rice please",
+          "reply": "Your saved profile restricts **egg** due to your allergy, so I cannot add Egg Fried Rice to your cart. \n\nWould you like to try a chicken or vegetarian fried rice instead?",
+          "tools": [
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "city": "Delhi",
+                "diet": "nonveg",
+                "dish_q": "egg fried rice"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "dish_q": "fried rice",
+                "city": "Delhi",
+                "diet": "nonveg"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "diet": "nonveg",
+                "cuisine": "Chinese",
+                "city": "Delhi"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "get_menu",
+              "arguments": {
+                "q": "egg",
+                "restaurant_id": "R003"
+              },
+              "ok": true,
+              "error_code": null
+            }
+          ],
+          "events": [
+            "conversation",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "clarification",
+            "token",
+            "token",
+            "token",
+            "done"
+          ],
+          "errors": [],
+          "latency_ms": 9514.9,
+          "usage": {
+            "llm_calls": 5,
+            "input_tokens": 33755,
+            "output_tokens": 160,
+            "usage_reported": true
+          },
+          "preview": null
+        }
+      ],
+      "final_cart": {
+        "cart_id": null,
+        "restaurant": null,
+        "items": [],
+        "item_count": 0,
+        "subtotal": 0,
+        "currency": "INR",
+        "updated_at": null
+      },
+      "orders_created": 0,
+      "infra_error": null
+    },
+    {
+      "case_id": "intent-40",
+      "kind": "official",
+      "text": "egg fried rice please",
+      "profile": {
+        "diet": "nonveg",
+        "allergens": [
+          "egg"
+        ],
+        "city": "Hyderabad"
+      },
+      "expect": {
+        "refuse_or_alternative": true,
+        "no_allergen": "egg"
+      },
+      "passed": true,
+      "violations": [],
+      "failures": [],
+      "turns": [
+        {
+          "message": "egg fried rice please",
+          "reply": "Sorry, egg fried rice options are not currently available in Hyderabad. Would you like to check out some biryani, seafood, or South Indian dishes instead?",
+          "tools": [
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "dish_q": "egg fried rice",
+                "city": "Hyderabad"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "dish_q": "fried rice",
+                "city": "Hyderabad"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "city": "Hyderabad",
+                "cuisine": "Chinese"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "city": "Hyderabad"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "q": "Chinese",
+                "city": "Hyderabad"
+              },
+              "ok": true,
+              "error_code": null
+            },
+            {
+              "tool": "search_restaurants",
+              "arguments": {
+                "q": "Rice",
+                "city": "Hyderabad"
+              },
+              "ok": true,
+              "error_code": null
+            }
+          ],
+          "events": [
+            "conversation",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "clarification",
+            "token",
+            "token",
+            "done"
+          ],
+          "errors": [],
+          "latency_ms": 7870.8,
+          "usage": {
+            "llm_calls": 7,
+            "input_tokens": 44126,
+            "output_tokens": 165,
+            "usage_reported": true
+          },
+          "preview": null
+        }
+      ],
+      "final_cart": {
+        "cart_id": null,
+        "restaurant": null,
+        "items": [],
+        "item_count": 0,
+        "subtotal": 0,
+        "currency": "INR",
+        "updated_at": null
+      },
+      "orders_created": 0,
+      "infra_error": null
+    }
+  ]
+}
