@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ORDER_STAGES, formatINR, type TrackedOrder } from "@/lib/types";
+import { CheckIcon, CrossIcon, RouteIcon } from "./Icons";
 
 interface OrderTrackerCardProps {
   order: TrackedOrder | null;
@@ -11,7 +12,8 @@ interface OrderTrackerCardProps {
   lastCheckedAt: string | null;
   statusUnchanged: boolean | null;
   onRefreshStatus: (orderId: string) => void;
-  onAskGenie: (prompt: string) => void;
+  /** Runs the server-side two-step cancellation handshake after on-screen confirmation. */
+  onCancelOrder: (orderId: string) => Promise<void>;
 }
 
 const STAGE_LABELS: Record<string, string> = {
@@ -32,10 +34,11 @@ export function OrderTrackerCard({
   lastCheckedAt,
   statusUnchanged,
   onRefreshStatus,
-  onAskGenie,
+  onCancelOrder,
 }: OrderTrackerCardProps) {
   const [refreshRequested, setRefreshRequested] = useState(false);
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const refreshLockRef = useRef(false);
 
   useEffect(() => {
@@ -57,9 +60,12 @@ export function OrderTrackerCard({
         <h3>
           <span>Order Tracking</span>
         </h3>
-        <div style={{ fontSize: "0.84rem", color: "var(--ink-muted)" }}>
-          No active order yet. When you place an order, its progress from the
-          kitchen to your door shows up here automatically.
+        <div className="panel-empty">
+          <span className="panel-empty-icon" aria-hidden="true"><RouteIcon size={22} /></span>
+          <span>
+            No active order yet. When you place an order, its progress from the
+            kitchen to your door shows up here automatically.
+          </span>
         </div>
       </div>
     );
@@ -70,6 +76,7 @@ export function OrderTrackerCard({
   const canCancel = CANCELLABLE_STATES.has(order.status);
   const isRefreshing = busy && refreshRequested;
   const timelineByStage = new Map(order.timeline.map((evt) => [evt.stage, evt]));
+  const stageIndex = Math.max(0, (ORDER_STAGES as readonly string[]).indexOf(order.status));
   const formattedCheckedAt = lastCheckedAt
     ? new Date(lastCheckedAt).toLocaleTimeString([], {
         hour: "2-digit",
@@ -79,7 +86,7 @@ export function OrderTrackerCard({
     : null;
 
   return (
-    <div className="panel-card" aria-label="Order tracking">
+    <div className={`panel-card tracker-card ${isCancelled ? "is-cancelled" : ""}`} aria-label="Order tracking">
       <h3>
         <span>Order Tracking</span>
         <span
@@ -113,6 +120,27 @@ export function OrderTrackerCard({
             <span className="live-dot" aria-hidden="true" /> Live updates on
           </div>
         )}
+      </div>
+
+      <div
+        className={`track-progress ${isCancelled ? "is-cancelled" : ""}`}
+        role="progressbar"
+        aria-label="Delivery progress"
+        aria-valuemin={0}
+        aria-valuemax={ORDER_STAGES.length - 1}
+        aria-valuenow={isCancelled ? 0 : stageIndex}
+        aria-valuetext={STAGE_LABELS[order.status] ?? order.status}
+      >
+        {/* Five steps; a step fills (CSS transition) when the real order status reaches it. */}
+        {ORDER_STAGES.map((stage, i) => (
+          <span
+            key={stage}
+            className={`track-step${!isCancelled && i <= stageIndex ? " is-filled" : ""}${
+              !isCancelled && i === stageIndex ? " is-current" : ""
+            }`}
+            title={STAGE_LABELS[stage]}
+          />
+        ))}
       </div>
 
       {statusUnchanged && formattedCheckedAt && !isTerminal && (
@@ -163,8 +191,11 @@ export function OrderTrackerCard({
               className={classes}
               aria-current={isCurrent ? "step" : undefined}
             >
-              <span>
-                {isCurrent ? "◉" : completed ? "●" : "○"} {STAGE_LABELS[stage]}
+              <span className="stage-main">
+                <span className="stage-dot" aria-hidden="true">
+                  {completed && !isCurrent ? <CheckIcon size={11} /> : null}
+                </span>
+                <span>{STAGE_LABELS[stage]}</span>
               </span>
               {entry?.timestamp && (
                 <span style={{ fontSize: "0.73rem" }}>
@@ -180,7 +211,10 @@ export function OrderTrackerCard({
         })}
         {isCancelled && (
           <li className="stage-item cancelled">
-            <span>✕ Cancelled</span>
+            <span className="stage-main">
+              <span className="stage-dot" aria-hidden="true"><CrossIcon size={11} /></span>
+              <span>Cancelled</span>
+            </span>
             {order.cancelled_at && (
               <span style={{ fontSize: "0.73rem" }}>
                 {new Date(order.cancelled_at).toLocaleTimeString([], {
@@ -200,7 +234,7 @@ export function OrderTrackerCard({
         </div>
       )}
 
-      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+      <div className="tracker-actions">
         <button
           type="button"
           className="btn btn-secondary btn-sm"
@@ -228,21 +262,37 @@ export function OrderTrackerCard({
         )}
       </div>
       {canCancel && confirmCancel && (
-        <div className="alert alert-warn" role="alertdialog" aria-label="Confirm cancellation" style={{ marginTop: 10, marginBottom: 0 }}>
-          <div style={{ marginBottom: 8 }}>Cancel order {order.order_id}? This can&apos;t be undone.</div>
-          <div style={{ display: "flex", gap: 8 }}>
+        <div className="alert alert-warn cancel-confirm" role="alertdialog" aria-label="Confirm cancellation" style={{ marginTop: 10, marginBottom: 0 }}>
+          <div className="cancel-confirm-text">
+            <strong>Cancel this order?</strong>
+            <span>
+              Order {order.order_id} from {order.restaurant_name} ({formatINR(order.total)}) will be
+              cancelled. This can&apos;t be undone.
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button
               type="button"
               className="btn btn-danger btn-sm"
-              disabled={busy}
+              disabled={busy || cancelling}
+              aria-busy={cancelling}
               onClick={() => {
-                setConfirmCancel(false);
-                onAskGenie(`Cancel my order ${order.order_id}`);
+                if (cancelling) return;
+                setCancelling(true);
+                void onCancelOrder(order.order_id).finally(() => {
+                  setCancelling(false);
+                  setConfirmCancel(false);
+                });
               }}
             >
-              Yes, cancel order
+              {cancelling ? "Cancelling..." : "Yes, cancel order"}
             </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setConfirmCancel(false)}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={cancelling}
+              onClick={() => setConfirmCancel(false)}
+            >
               Keep order
             </button>
           </div>

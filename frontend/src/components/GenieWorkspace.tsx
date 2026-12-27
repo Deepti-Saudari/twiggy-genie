@@ -10,6 +10,7 @@ import {
 } from "react";
 import {
   APIError,
+  cancelOrderWithConsent,
   clearCart,
   fetchCart,
   fetchConversationDetail,
@@ -43,6 +44,7 @@ import {
   extractLatestTrackedOrderFromMessages,
 } from "@/lib/chatState";
 import {
+  TOOL_ACTIVITY_LABELS,
   formatDietLabel,
   formatINR,
   type CartSnapshot,
@@ -53,12 +55,24 @@ import {
   type TrackedOrder,
   type UserProfile,
 } from "@/lib/types";
-import { FALLBACK_PROMPTS } from "@/lib/fallbackPrompts";
 import { CartPanel } from "./CartPanel";
+import { DiscoverHome } from "./DiscoverHome";
+import { GenieMark, GenieWordmark } from "./GenieMark";
+import { ArrowIcon, BagIcon, MenuIcon, MicIcon } from "./Icons";
 import { OrderPreviewCard } from "./OrderPreviewCard";
+import { ResultCards } from "./ResultCards";
 import { OrderTrackerCard } from "./OrderTrackerCard";
 import { ProfileModal } from "./ProfileModal";
-import { ToolActivityList } from "./ToolActivityList";
+import { ToolActivityList, type ToolTiming } from "./ToolActivityList";
+import { guardrailNotes } from "@/lib/guardrails";
+
+/** Status line while Genie works, from the tool that is actually running. */
+const AGENT_STATUS: Record<string, string> = {
+  search_restaurants: "Searching menus",
+  get_menu: "Reading the menu",
+  add_to_cart: "Updating your cart",
+  preview_order: "Preparing your preview",
+};
 
 interface GenieWorkspaceProps {
   token: string;
@@ -116,6 +130,21 @@ export function GenieWorkspace({
   const [ttsSupported, setTtsSupported] = useState(false);
   const [speakReplies, setSpeakReplies] = useState(false);
   const [liveTracking, setLiveTracking] = useState(false);
+  /** Presentation only: which view the centre pane shows when a conversation exists. */
+  const [view, setView] = useState<"discover" | "chat">("discover");
+  // Desktop only: the cart & tracking column can be folded away so the conversation has room.
+  const [panelOpen, setPanelOpen] = useState(true);
+  // Mirrors the browser's own speechSynthesis state while "Read replies aloud" is on (display only).
+  const [ttsSpeaking, setTtsSpeaking] = useState(false);
+  const viewMountedRef = useRef(false);
+  // Presentation only: arrival times of live tool_call / tool_result events, per assistant message.
+  const [toolTimings, setToolTimings] = useState<Record<string, ToolTiming[]>>({});
+  // Presentation only: the server id a reply receives on "done" -> the id it streamed under, so the
+  // row keeps its React key (no remount, no replayed entrance animations) and its live timings.
+  const [replyKeyAlias, setReplyKeyAlias] = useState<Record<string, string>>({});
+  const [cartBouncing, setCartBouncing] = useState(false);
+  const [checksFlash, setChecksFlash] = useState(false);
+  const prevCartCountRef = useRef<number | null>(null);
   const dictationRef = useRef<VoiceDictationController | null>(null);
   const preDictationInputRef = useRef("");
   const orderPreviewRef = useRef<OrderPreviewPayload | null>(null);
@@ -315,6 +344,24 @@ export function GenieWorkspace({
     }
   }
 
+  async function handleCancelOrder(orderId: string) {
+    setErrorBanner(null);
+    try {
+      const cancelled = await cancelOrderWithConsent(token, orderId);
+      setTrackedOrder(cancelled);
+      setOrderLastCheckedAt(new Date().toISOString());
+      setOrderStatusUnchanged(false);
+    } catch (err) {
+      if (err instanceof APIError && err.status === 401) {
+        onLogout();
+        return;
+      }
+      setErrorBanner(err instanceof Error ? err.message : "Could not cancel the order.");
+      // Show the authoritative status (e.g. it moved past PREPARING meanwhile).
+      void sendMessage(`Track my order ${orderId}`, { trackOrderId: orderId });
+    }
+  }
+
   async function handleCartMutation(
     action: () => Promise<CartSnapshot>,
     invalidatesPreview = true,
@@ -339,17 +386,90 @@ export function GenieWorkspace({
     }
   }
 
+  const discoverShowing = messages.length === 0 || view === "discover";
+
   useEffect(() => {
-    if (scrollRef.current) {
+    // Follow the newest message in the conversation; Discover always opens at the top.
+    if (scrollRef.current && !discoverShowing) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
-  }, [messages, orderPreview, isStreaming]);
+  }, [messages, orderPreview, isStreaming, discoverShowing]);
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  // Any message being sent, or a past conversation being opened, shows the conversation.
+  useEffect(() => {
+    if (isStreaming) setView("chat");
+  }, [isStreaming]);
+  useEffect(() => {
+    if (activeConvId) setView("chat");
+  }, [activeConvId]);
+
+  // Presentation only: a short fade-and-rise whenever the main view changes.
+  useEffect(() => {
+    if (!viewMountedRef.current) {
+      viewMountedRef.current = true;
+      return;
+    }
+    const el = scrollRef.current;
+    if (!el || typeof el.animate !== "function") return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    el.animate(
+      [
+        { opacity: 0, transform: "translateY(16px)" },
+        { opacity: 1, transform: "none" },
+      ],
+      { duration: 260, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+    );
+  }, [discoverShowing, activeConvId]);
+
+  // Presentation only: reflect whether the browser is currently reading a reply aloud.
+  useEffect(() => {
+    if (!speakReplies || typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setTtsSpeaking(false);
+      return;
+    }
+    const id = window.setInterval(() => setTtsSpeaking(window.speechSynthesis.speaking), 350);
+    return () => {
+      window.clearInterval(id);
+      setTtsSpeaking(false);
+    };
+  }, [speakReplies]);
+
+  function scrollToTop() {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }
+
+  function goDiscover() {
+    setView("discover");
+    setMobilePane("chat");
+    setSidebarOpen(false);
+    window.requestAnimationFrame(scrollToTop);
+  }
+
+  function goChat() {
+    setView("chat");
+    setMobilePane("chat");
+    setSidebarOpen(false);
+    window.requestAnimationFrame(() => inputRef.current?.focus());
+  }
+
+  function goOrders() {
+    setSidebarOpen(false);
+    setPanelOpen(true);
+    setMobilePane("side");
+    window.requestAnimationFrame(() => {
+      const target = document.getElementById("orders-section");
+      if (!target) return;
+      const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      target.scrollIntoView({ block: "start", behavior: reduce ? "auto" : "smooth" });
+      target.focus({ preventScroll: true });
+    });
+  }
 
   async function selectConversation(conversationId: string) {
     if (isStreaming) return;
@@ -441,7 +561,24 @@ export function GenieWorkspace({
         trackOrderId: options?.trackOrderId ?? null,
         signal: controller.signal,
         onEvent: (evt) => {
+          const tracesBefore = turnState.assistantMessage.tool_traces;
           turnState = applySSEEvent(turnState, evt);
+          if (evt.event === "tool_call" || evt.event === "tool_result") {
+            recordToolTiming(
+              evt.event,
+              tracesBefore,
+              turnState.assistantMessage.tool_traces,
+              tempAssistantId,
+              turnState.assistantMessage.id,
+            );
+          }
+          if (evt.event === "done" && turnState.assistantMessage.id !== tempAssistantId) {
+            const finalId = turnState.assistantMessage.id;
+            setReplyKeyAlias((prev) => ({ ...prev, [finalId]: tempAssistantId }));
+            setToolTimings((prev) =>
+              prev[tempAssistantId] ? { ...prev, [finalId]: prev[tempAssistantId] } : prev,
+            );
+          }
           if (turnState.conversationId) {
             setActiveConvId(turnState.conversationId);
           }
@@ -512,6 +649,43 @@ export function GenieWorkspace({
 
   sendMessageRef.current = sendMessage;
 
+  /** Stores when a live tool call started / finished (client-observed, from real SSE events). */
+  function recordToolTiming(
+    kind: "tool_call" | "tool_result",
+    before: ToolTrace[],
+    after: ToolTrace[],
+    tempId: string,
+    realId: string,
+  ) {
+    const now = performance.now();
+    // CHECKS tile flashes once when a live result carries a guardrail block or flag.
+    if (
+      kind === "tool_result" &&
+      after.some(
+        (trace, i) =>
+          before[i]?.status === "running" &&
+          trace.status !== "running" &&
+          guardrailNotes(trace).some((n) => n.outcome !== "passed"),
+      )
+    ) {
+      setChecksFlash(true);
+    }
+    setToolTimings((prev) => {
+      const list = [...(prev[tempId] ?? prev[realId] ?? [])];
+      if (kind === "tool_call") {
+        if (after.length > before.length) list[after.length - 1] = { start: now };
+      } else {
+        after.forEach((trace, i) => {
+          const t = list[i];
+          if (before[i]?.status === "running" && trace.status !== "running" && t && t.end === undefined) {
+            list[i] = { ...t, end: now };
+          }
+        });
+      }
+      return { ...prev, [tempId]: list, [realId]: list };
+    });
+  }
+
   function handleFormSubmit(e: FormEvent) {
     e.preventDefault();
     if (dictationRef.current?.active) {
@@ -532,10 +706,41 @@ export function GenieWorkspace({
     }
   }
 
-  const latestTraces: ToolTrace[] =
-    [...messages]
-      .reverse()
-      .find((m) => m.role === "assistant" && m.tool_traces.length > 0)?.tool_traces ?? [];
+  const showDiscover = messages.length === 0 || view === "discover";
+
+  const latestTraceMsg = [...messages]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.tool_traces.length > 0);
+  const latestTraces: ToolTrace[] = latestTraceMsg?.tool_traces ?? [];
+
+  // Status line: only while a tool call is actually running in the streaming reply.
+  const lastMsg = messages[messages.length - 1];
+  const runningTool =
+    isStreaming && lastMsg?.role === "assistant"
+      ? [...lastMsg.tool_traces].reverse().find((t) => t.status === "running")
+      : undefined;
+  const agentStatus = runningTool
+    ? AGENT_STATUS[runningTool.tool_name] ?? TOOL_ACTIVITY_LABELS[runningTool.tool_name] ?? "Working"
+    : null;
+
+  // Right-panel status tiles: derived only from state the app already holds.
+  const tileEta =
+    orderPreview?.eta_minutes ?? (trackedOrder && !trackedTerminal ? trackedOrder.eta_minutes : null);
+  const tileBudgetLeft = user.budget !== null && cart ? user.budget - cart.subtotal : null;
+  const guardNotes = messages.flatMap((m) => m.tool_traces.flatMap((t) => guardrailNotes(t)));
+  const tileGuardChecks = guardNotes.length;
+  const blockingNotes = guardNotes.filter((n) => n.outcome !== "passed");
+  const latestBlock = blockingNotes.length > 0 ? blockingNotes[blockingNotes.length - 1] : null;
+  const cartCount = cart ? cart.item_count : null;
+  const dietBadgeClass =
+    user.diet === "nonveg" ? "badge-nonveg" : user.diet === "egg" || user.diet === "eggetarian" ? "badge-egg" : "badge-veg";
+
+  // Cart pill bounces once when the real cart count changes (not on first load).
+  useEffect(() => {
+    const prev = prevCartCountRef.current;
+    prevCartCountRef.current = cartCount;
+    if (prev !== null && cartCount !== null && prev !== cartCount) setCartBouncing(true);
+  }, [cartCount]);
 
   return (
     <div className="workspace">
@@ -543,34 +748,94 @@ export function GenieWorkspace({
         <div className="topbar-left">
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="btn btn-ghost btn-sm icon-btn"
             onClick={() => setSidebarOpen((prev) => !prev)}
             aria-label="Toggle conversations"
+            aria-expanded={sidebarOpen}
           >
-            ☰
+            <MenuIcon size={19} />
           </button>
-          <div className="brand-mark topbar-brand">
-            <span className="brand-dot" style={{ width: 28, height: 28, fontSize: "0.95rem" }}>
-              T
-            </span>
-            <span>Twiggy Genie</span>
-          </div>
+          <GenieWordmark size={30} className="topbar-brand" />
         </div>
 
+        <nav className="topnav" aria-label="Main">
+          <a
+            href="#discover"
+            className={showDiscover ? "active" : ""}
+            aria-current={showDiscover ? "page" : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              goDiscover();
+            }}
+          >
+            Discover
+          </a>
+          <a
+            href="#chat"
+            className={!showDiscover ? "active" : ""}
+            aria-current={!showDiscover ? "page" : undefined}
+            onClick={(e) => {
+              e.preventDefault();
+              goChat();
+            }}
+          >
+            Chat with Genie
+          </a>
+          <a
+            href="#orders"
+            onClick={(e) => {
+              e.preventDefault();
+              goOrders();
+            }}
+          >
+            Orders
+          </a>
+          <a
+            href="#profile"
+            onClick={(e) => {
+              e.preventDefault();
+              setProfileOpen(true);
+            }}
+          >
+            Profile
+          </a>
+        </nav>
+
         <div className="topbar-right">
-          <span className="badge badge-veg topbar-badge" title="Saved diet">
+          <span className={`badge ${dietBadgeClass} topbar-badge`} title="Saved diet">
             {formatDietLabel(user.diet)}
           </span>
           {user.allergens.length > 0 && (
-            <span className="badge badge-error topbar-badge" title="Restricted allergens">
+            <span className="badge badge-neutral topbar-badge" title="Restricted allergens">
               No {user.allergens.join(", ")}
             </span>
           )}
           <button
             type="button"
+            className={`panel-toggle ${panelOpen ? "is-open" : ""}${cartBouncing ? " is-bouncing" : ""}`}
+            onAnimationEnd={(e) => {
+              if (e.animationName === "pill-bounce") setCartBouncing(false);
+            }}
+            onClick={() => setPanelOpen((prev) => !prev)}
+            aria-expanded={panelOpen}
+            aria-controls="side-panel"
+            title={panelOpen ? "Hide cart and order tracking" : "Show cart and order tracking"}
+          >
+            <BagIcon size={16} />
+            <span className="panel-toggle-label">Cart</span>
+            <span className="panel-toggle-count" key={cart?.item_count ?? 0}>
+              {cart?.item_count ?? 0}
+            </span>
+            <span className="sr-only">{panelOpen ? " (hide panel)" : " (show panel)"}</span>
+          </button>
+          <button
+            type="button"
             className="profile-pill"
             onClick={() => setProfileOpen(true)}
           >
+            <span className="profile-avatar" aria-hidden="true">
+              {(user.name || "?").trim().charAt(0).toUpperCase()}
+            </span>
             <span className="profile-name">{user.name}</span>
             <span className="profile-meta">
               {user.city}
@@ -583,23 +848,31 @@ export function GenieWorkspace({
       <div className="mobile-tabs">
         <button
           type="button"
-          className={`btn btn-sm ${mobilePane === "chat" ? "btn-primary" : "btn-secondary"}`}
-          style={{ flex: 1 }}
-          onClick={() => setMobilePane("chat")}
+          className={`btn btn-sm ${mobilePane === "chat" && showDiscover ? "btn-primary" : "btn-secondary"}`}
+          onClick={goDiscover}
+        >
+          Discover
+        </button>
+        <button
+          type="button"
+          className={`btn btn-sm ${mobilePane === "chat" && !showDiscover ? "btn-primary" : "btn-secondary"}`}
+          onClick={() => {
+            setMobilePane("chat");
+            if (messages.length > 0) setView("chat");
+          }}
         >
           Chat
         </button>
         <button
           type="button"
           className={`btn btn-sm ${mobilePane === "side" ? "btn-primary" : "btn-secondary"}`}
-          style={{ flex: 1 }}
           onClick={() => setMobilePane("side")}
         >
           Cart ({cart?.item_count ?? 0}) &amp; Tracking
         </button>
       </div>
 
-      <div className="workspace-grid">
+      <div className={`workspace-grid ${panelOpen ? "" : "panel-collapsed"}`}>
         <aside className={`sidebar ${sidebarOpen ? "mobile-open" : ""}`}>
           <button
             type="button"
@@ -610,13 +883,11 @@ export function GenieWorkspace({
           >
             + New chat
           </button>
-          <div style={{ fontSize: "0.75rem", fontWeight: 700, color: "var(--ink-muted)", marginTop: 4 }}>
-            CONVERSATIONS
-          </div>
+          <div className="sidebar-label">Conversations</div>
           <div className="conv-list">
             {conversations.length === 0 ? (
-              <div style={{ fontSize: "0.82rem", color: "var(--ink-muted)", padding: "6px 2px" }}>
-                No conversations yet.
+              <div className="sidebar-empty">
+                No conversations yet. Your chats with Genie will appear here.
               </div>
             ) : (
               conversations.map((conv) => (
@@ -642,7 +913,7 @@ export function GenieWorkspace({
         </aside>
 
         <main className={`chat-pane ${mobilePane === "side" ? "mobile-hidden" : ""}`}>
-          <div className="chat-scroll" ref={scrollRef}>
+          <div className={`chat-scroll ${showDiscover ? "is-discover" : ""}`} ref={scrollRef}>
             {errorBanner && (
               <div className="alert alert-error" role="alert" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                 <span>{errorBanner}</span>
@@ -656,43 +927,30 @@ export function GenieWorkspace({
               </div>
             )}
 
-            {messages.length === 0 ? (
-              <div className="empty-state">
-                <h2>What are you craving in {user.city}?</h2>
-                <p>
-                  Genie searches real menus through MCP, respects your{" "}
-                  <strong>{formatDietLabel(user.diet)}</strong> profile
-                  {user.allergens.length > 0
-                    ? ` and avoids ${user.allergens.join(", ")}`
-                    : ""}
-                  , and always shows an order preview before placing anything.
-                </p>
-                {suggestions && (
-                  <p className="context-line">
-                    {suggestions.meal_period.charAt(0).toUpperCase() + suggestions.meal_period.slice(1)} time in {user.city}
-                    {suggestions.weather
-                      ? ` · ${suggestions.weather.temperature_c}°C, ${suggestions.weather.condition}`
-                      : ""}
-                    {suggestions.has_order_history ? " · picks based on your past orders" : ""}
-                  </p>
-                )}
-                <div className="starter-grid">
-                  {(suggestions?.prompts?.length ? suggestions.prompts : FALLBACK_PROMPTS).map((prompt) => (
-                    <button
-                      key={prompt}
-                      type="button"
-                      className="starter-btn"
-                      onClick={() => void sendMessage(prompt)}
-                    >
-                      {prompt}
-                    </button>
-                  ))}
-                </div>
-              </div>
+            {showDiscover ? (
+              <DiscoverHome
+                token={token}
+                user={user}
+                suggestions={suggestions}
+                busy={isStreaming}
+                onAsk={(prompt) => void sendMessage(prompt)}
+                onFocusComposer={() => inputRef.current?.focus()}
+                onAuthError={onLogout}
+              />
             ) : (
               messages.map((msg) => (
-                <div key={msg.id} className={`msg-row ${msg.role}`}>
+                <div
+                  key={replyKeyAlias[msg.id] ?? msg.id}
+                  className={`msg-row ${msg.role}${msg.isStreaming ? " is-streaming" : ""}${msg.isLiveUpdate ? " is-live" : ""}`}
+                >
                   <div className="msg-label">
+                    {msg.role === "assistant" ? (
+                      <GenieMark size={22} className={msg.isStreaming ? "is-thinking" : ""} />
+                    ) : (
+                      <span className="msg-avatar-user" aria-hidden="true">
+                        {(user.name || "?").trim().charAt(0).toUpperCase()}
+                      </span>
+                    )}
                     <span>{msg.role === "user" ? "You" : "Genie"}</span>
                     {msg.isClarification && (
                       <span className="badge badge-warn">Needs your input</span>
@@ -706,20 +964,42 @@ export function GenieWorkspace({
                   </div>
 
                   {msg.role === "assistant" && msg.tool_traces.length > 0 && (
-                    <ToolActivityList traces={msg.tool_traces} />
+                    <ToolActivityList traces={msg.tool_traces} timings={toolTimings[msg.id]} />
                   )}
 
                   {(msg.content || msg.isStreaming) && (
-                    <div className="msg-bubble">
-                      {msg.content || "Working through your request..."}
+                    <div className={`msg-bubble ${!msg.content && msg.isStreaming ? "is-typing" : ""}`}>
+                      {msg.content ? (
+                        <>
+                          {msg.content}
+                          {msg.isStreaming && <span className="stream-caret" aria-hidden="true" />}
+                        </>
+                      ) : (
+                        <>
+                          <span className="typing-dots" aria-hidden="true">
+                            <span />
+                            <span />
+                            <span />
+                          </span>
+                          Working through your request...
+                        </>
+                      )}
                     </div>
+                  )}
+
+                  {msg.role === "assistant" && msg.tool_traces.length > 0 && (
+                    <ResultCards
+                      traces={msg.tool_traces}
+                      busy={isStreaming}
+                      onAsk={(prompt) => void sendMessage(prompt)}
+                    />
                   )}
                 </div>
               ))
             )}
 
-            {orderPreview && (
-              <div style={{ maxWidth: 680 }}>
+            {orderPreview && !showDiscover && (
+              <div className="preview-wrap">
                 <OrderPreviewCard
                   preview={orderPreview}
                   busy={isStreaming}
@@ -734,8 +1014,32 @@ export function GenieWorkspace({
           </div>
 
           <div className="composer-wrap">
+            {agentStatus && (
+              <div className="agent-status" role="status">
+                <span>{agentStatus}</span>
+                <span className="agent-dots" aria-hidden="true">
+                  <i />
+                  <i />
+                  <i />
+                </span>
+              </div>
+            )}
             {dictation && (
-              <div className="dictation-panel" role="group" aria-label="Voice dictation">
+              <div
+                className={`dictation-panel phase-${dictation.phase} ${dictation.holdReason ? "is-held" : ""}`}
+                role="group"
+                aria-label="Voice dictation"
+              >
+                <div className="voice-visual" aria-hidden="true">
+                  <span className="voice-orb">
+                    <MicIcon size={20} />
+                  </span>
+                  <span className={`waveform ${dictation.interimText ? "is-hearing" : ""}`}>
+                    {Array.from({ length: 14 }, (_, i) => (
+                      <span key={i} style={{ animationDelay: `${(i % 7) * 90}ms` }} />
+                    ))}
+                  </span>
+                </div>
                 <div className="dictation-status">
                   <span
                     className={`dictation-dot ${dictation.phase === "listening" ? "is-live" : ""}`}
@@ -807,13 +1111,13 @@ export function GenieWorkspace({
               {voiceSupported && !dictationActive && (
                 <button
                   type="button"
-                  className="btn btn-icon btn-secondary"
+                  className="btn btn-icon btn-secondary mic-btn"
                   onClick={startDictation}
                   disabled={isStreaming}
                   aria-label="Speak your order"
                   title="Speak your order (English or Hinglish). Pauses are fine; tap Done when finished."
                 >
-                  🎤
+                  <MicIcon size={20} />
                 </button>
               )}
               {dictationActive ? null : isStreaming ? (
@@ -827,15 +1131,27 @@ export function GenieWorkspace({
               ) : (
                 <button
                   type="submit"
-                  className="btn btn-primary"
+                  className="btn btn-primary send-btn"
                   disabled={!input.trim()}
                 >
                   Send
+                  <ArrowIcon size={16} />
                 </button>
               )}
             </form>
             <div className="composer-hint">
               <span>Enter to send &middot; Shift+Enter for a new line</span>
+              {ttsSpeaking && (
+                <span className="speaking-indicator" role="status">
+                  <span className="speak-bars" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  Genie is speaking
+                </span>
+              )}
               {ttsSupported ? (
                 <label className="speak-toggle">
                   <input
@@ -852,7 +1168,40 @@ export function GenieWorkspace({
           </div>
         </main>
 
-        <aside className={`right-panel ${mobilePane === "side" ? "mobile-active" : ""}`}>
+        <aside
+          id="side-panel"
+          className={`right-panel ${mobilePane === "side" ? "mobile-active" : ""}`}
+        >
+          <div className="status-tiles" role="group" aria-label="Order at a glance">
+            <div className="status-tile">
+              <span className="status-tile-label">ETA</span>
+              <span className="status-tile-value">{tileEta !== null ? `${tileEta}m` : "—"}</span>
+            </div>
+            <div className="status-tile is-ink">
+              <span className="status-tile-label">Budget left</span>
+              <span className="status-tile-value">
+                {tileBudgetLeft === null
+                  ? "—"
+                  : tileBudgetLeft < 0
+                    ? `−${formatINR(-tileBudgetLeft)}`
+                    : formatINR(tileBudgetLeft)}
+              </span>
+            </div>
+            <div
+              className={`status-tile${checksFlash ? " is-flashing" : ""}`}
+              onAnimationEnd={(e) => {
+                if (e.animationName === "tile-flash") setChecksFlash(false);
+              }}
+            >
+              <span className="status-tile-label">Checks</span>
+              <span className="status-tile-value">{tileGuardChecks > 0 ? `✓ ${tileGuardChecks}` : "—"}</span>
+              {latestBlock && (
+                <span className="status-tile-note" title={latestBlock.text}>
+                  {latestBlock.short}
+                </span>
+              )}
+            </div>
+          </div>
           <CartPanel
             cart={cart}
             user={user}
@@ -865,6 +1214,7 @@ export function GenieWorkspace({
             onClearCart={() => handleCartMutation(() => clearCart(token))}
             onRefresh={() => handleCartMutation(() => fetchCart(token), false)}
           />
+          <div id="orders-section" className="orders-anchor" tabIndex={-1}>
           <OrderTrackerCard
             order={trackedOrder}
             live={liveTracking}
@@ -874,16 +1224,21 @@ export function GenieWorkspace({
             onRefreshStatus={(orderId) =>
               void sendMessage(`Track my order ${orderId}`, { trackOrderId: orderId })
             }
-            onAskGenie={(prompt) => void sendMessage(prompt)}
+            onCancelOrder={handleCancelOrder}
           />
+          </div>
           {latestTraces.length > 0 && (
-            <div className="panel-card">
-              <h3>
+            <details className="panel-card activity-card" open>
+              <summary>
                 <span>What Genie did</span>
                 <span className="badge badge-neutral">{latestTraces.length}</span>
-              </h3>
-              <ToolActivityList traces={latestTraces} compact />
-            </div>
+              </summary>
+              <ToolActivityList
+                traces={latestTraces}
+                compact
+                timings={latestTraceMsg ? toolTimings[latestTraceMsg.id] : undefined}
+              />
+            </details>
           )}
         </aside>
       </div>

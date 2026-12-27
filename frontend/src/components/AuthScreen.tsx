@@ -2,6 +2,10 @@
 
 import { useState, type FormEvent } from "react";
 import { APIError, createDemoUser, loginUser, registerUser } from "@/lib/api";
+import { heroPhoto } from "@/lib/foodArt";
+import { GenieWordmark } from "./GenieMark";
+import { FoodImage } from "./FoodImage";
+import { CheckIcon } from "./Icons";
 import {
   ALLERGEN_OPTIONS,
   CITIES,
@@ -93,44 +97,52 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   return (
     <div className="auth-page">
       <section className="auth-hero">
-        <div>
-          <div className="brand-mark">
-            <span className="brand-dot">T</span>
-            <span>Twiggy Genie</span>
-          </div>
-          <h1>Tell Genie what you&apos;re craving. It handles the rest.</h1>
+        <div className="auth-hero-content">
+          <GenieWordmark size={36} />
+          <span className="eyebrow">Your AI food concierge</span>
+          <h1>
+            Food discovery, <em>with a little magic.</em>
+          </h1>
           <p>
             Ask in plain English or Hinglish, by typing or speaking. Genie finds
             dishes from 120 restaurants across six cities, respects your diet and
             allergies, shows you exactly what you&apos;ll pay, and never orders
             without your go-ahead.
           </p>
+          <figure className="auth-hero-photo">
+            <FoodImage photo={heroPhoto()} name="Thali" eager />
+            <figcaption>A home-style vegetarian thali &middot; photo credits inside the app</figcaption>
+          </figure>
           <ul className="auth-features">
             <li>
-              <span>&#10003;</span>
+              <span className="auth-feature-icon" aria-hidden="true"><CheckIcon size={13} /></span>
               <span>Diet, Jain and allergy rules checked on every item, not just suggested.</span>
             </li>
             <li>
-              <span>&#10003;</span>
+              <span className="auth-feature-icon" aria-hidden="true"><CheckIcon size={13} /></span>
               <span>See every step Genie takes: searches, menus, cart changes.</span>
             </li>
             <li>
-              <span>&#10003;</span>
+              <span className="auth-feature-icon" aria-hidden="true"><CheckIcon size={13} /></span>
               <span>Clear order preview first; orders over ₹2,000 need a second confirmation.</span>
             </li>
             <li>
-              <span>&#10003;</span>
+              <span className="auth-feature-icon" aria-hidden="true"><CheckIcon size={13} /></span>
               <span>Live order tracking from kitchen to doorstep.</span>
             </li>
           </ul>
         </div>
-        <div style={{ fontSize: "0.8rem", opacity: 0.72 }}>
+        <div className="auth-hero-foot">
           Also available in ChatGPT, Claude, Gemini and any MCP-compatible assistant.
         </div>
       </section>
 
       <section className="auth-card-wrap">
         <div className="auth-card">
+          <div className="auth-card-head">
+            <h2>Welcome to Twiggy Genie</h2>
+            <p>Start as a guest in seconds, or sign in to keep your order history.</p>
+          </div>
           <div className="auth-tabs" role="tablist" aria-label="Authentication mode">
             <button
               type="button"

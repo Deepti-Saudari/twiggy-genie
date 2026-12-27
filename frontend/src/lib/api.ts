@@ -2,6 +2,7 @@
 // Browser code communicates ONLY with /api/* (never directly with /mcp or LLM keys).
 
 import { consumeSSEStream } from "./sse.ts";
+import type { RestaurantListResponse, RestaurantMenuResponse } from "./discovery.ts";
 import type {
   AuthResponse,
   CartSnapshot,
@@ -12,6 +13,7 @@ import type {
   ParsedSSEEvent,
   ProfileUpdatePayload,
   RegisterPayload,
+  TrackedOrder,
   UserProfile,
 } from "./types.ts";
 
@@ -273,6 +275,33 @@ export function clearCart(token: string): Promise<CartSnapshot> {
   return apiRequest<CartSnapshot>("/api/cart", { method: "DELETE", token });
 }
 
+export interface CancellationConsent {
+  cancellation_token: string;
+  order_id: string;
+  order_status: string;
+  expires_at: string;
+  expires_in_seconds: number;
+  message: string;
+}
+
+/**
+ * Cancel an order with the server's two-step consent handshake. Call only after the
+ * user has explicitly confirmed on screen: step 1 issues a single-use token bound to
+ * this user and order (nothing is cancelled yet); step 2 cancels with that token.
+ */
+export async function cancelOrderWithConsent(token: string, orderId: string): Promise<TrackedOrder> {
+  const path = `/api/orders/${encodeURIComponent(orderId)}`;
+  const consent = await apiRequest<CancellationConsent>(`${path}/cancel-consent`, {
+    method: "POST",
+    token,
+  });
+  return apiRequest<TrackedOrder>(`${path}/cancel`, {
+    method: "POST",
+    token,
+    body: { cancellation_token: consent.cancellation_token },
+  });
+}
+
 export interface SuggestionsResponse {
   meal_period: string;
   local_time: string;
@@ -285,6 +314,28 @@ export interface SuggestionsResponse {
 
 export function fetchSuggestions(token: string): Promise<SuggestionsResponse> {
   return apiRequest<SuggestionsResponse>("/api/suggestions", { token });
+}
+
+/** Read-only restaurant listing (existing GET /api/restaurants) for the Discover screen. */
+export function fetchRestaurants(
+  token: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<RestaurantListResponse> {
+  return apiRequest<RestaurantListResponse>(`/api/restaurants?${query}`, { token, signal });
+}
+
+/** Read-only menu (existing GET /api/restaurants/{id}/menu) for Discover's "Dishes to try". */
+export function fetchRestaurantMenu(
+  token: string,
+  restaurantId: string,
+  query: string,
+  signal?: AbortSignal,
+): Promise<RestaurantMenuResponse> {
+  return apiRequest<RestaurantMenuResponse>(
+    `/api/restaurants/${encodeURIComponent(restaurantId)}/menu?${query}`,
+    { token, signal },
+  );
 }
 
 /** G3: subscribe to live lifecycle pushes for one owned order (SSE over fetch). */

@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import type { AuthResponse, UserProfile } from "@/lib/types";
 import { AuthScreen } from "@/components/AuthScreen";
+import { GenieMark } from "@/components/GenieMark";
 import { GenieWorkspace } from "@/components/GenieWorkspace";
 
 export default function HomePage() {
@@ -60,17 +61,9 @@ export default function HomePage() {
 
   if (bootstrapping) {
     return (
-      <div
-        style={{
-          minHeight: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          color: "var(--ink-muted)",
-          fontSize: "0.95rem",
-        }}
-      >
-        Loading Twiggy Genie...
+      <div className="boot-screen" role="status">
+        <GenieMark size={52} className="is-thinking" />
+        <span>Loading Twiggy Genie...</span>
       </div>
     );
   }

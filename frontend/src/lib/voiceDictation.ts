@@ -122,14 +122,23 @@ const CONFIRMATION_LIKE_RE = new RegExp(
 );
 
 /**
- * True when a transcript could be read as confirming an order: a confirmation
- * word near the start (the backend's own affirmative patterns are anchored at
- * the start of the message), or anywhere in a short reply such as
- * "okay, place it" / "haan kar do".
+ * Any mention of cancelling, anywhere in the transcript ("cancel my order",
+ * "yes cancel it", "order cancel kar do", "कैंसिल कर दो"). Cancelling a placed
+ * order cannot be undone, so such dictation is held for Done like a confirmation;
+ * the backend cancellation-consent gate still decides whether it authorises anything.
+ */
+const CANCEL_LIKE_RE = /\bcancel\w*|रद्द|कैंसिल|कैंसल/i;
+
+/**
+ * True when a transcript could be read as confirming an order, or mentions
+ * cancelling one anywhere; otherwise a confirmation word near the start (the
+ * backend's own affirmative patterns are anchored at the start of the message),
+ * or anywhere in a short reply such as "okay, place it" / "haan kar do".
  */
 export function looksLikeConfirmation(text: string): boolean {
   const words = text.trim().split(/\s+/).filter(Boolean);
   if (words.length === 0) return false;
+  if (CANCEL_LIKE_RE.test(text)) return true;
   if (CONFIRMATION_LIKE_RE.test(words.slice(0, 3).join(" "))) return true;
   return words.length <= 6 && CONFIRMATION_LIKE_RE.test(words.join(" "));
 }

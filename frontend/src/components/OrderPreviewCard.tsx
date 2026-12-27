@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { cuisineTone, dishPhoto } from "@/lib/foodArt";
 import { formatINR, type OrderPreviewPayload } from "@/lib/types";
+import { FoodImage } from "./FoodImage";
 
 interface OrderPreviewCardProps {
   preview: OrderPreviewPayload;
@@ -40,10 +42,21 @@ export function OrderPreviewCard({
 
   return (
     <div className="preview-card" role="region" aria-label="Order preview and confirmation">
-      <h4>
-        <span>Order Preview</span>
-        <span className="badge badge-neutral">{preview.restaurant.name}</span>
-      </h4>
+      <div className="preview-head">
+        <FoodImage
+          photo={null}
+          name={preview.restaurant.name}
+          tone={cuisineTone(preview.restaurant.cuisine)}
+          className="thumb-sm"
+        />
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <span className="preview-kicker">Review before anything is ordered</span>
+          <h4>
+            <span>Order Preview</span>
+            <span className="badge badge-neutral">{preview.restaurant.name}</span>
+          </h4>
+        </div>
+      </div>
 
       <div className="preview-meta">
         Delivering to <strong>{preview.delivery_address}</strong>
@@ -69,7 +82,13 @@ export function OrderPreviewCard({
 
       {preview.items.map((item) => (
         <div key={item.dish_id} className="cart-item-row">
-          <div>
+          <FoodImage
+            photo={dishPhoto(item.name)}
+            name={item.name}
+            tone={cuisineTone(preview.restaurant.cuisine)}
+            className="thumb-xs"
+          />
+          <div style={{ flex: 1, minWidth: 0 }}>
             <strong>
               {item.quantity} &times; {item.name}
             </strong>
@@ -140,14 +159,7 @@ export function OrderPreviewCard({
       )}
 
       {preview.confirmation_id && (
-        <div
-          style={{
-            marginTop: 8,
-            fontSize: "0.74rem",
-            color: "var(--ink-muted)",
-            wordBreak: "break-all",
-          }}
-        >
+        <div className="confirmation-id">
           Confirmation ID: <code>{preview.confirmation_id}</code>
         </div>
       )}

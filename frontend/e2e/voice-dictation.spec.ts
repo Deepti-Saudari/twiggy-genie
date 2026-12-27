@@ -305,3 +305,75 @@ test("unsupported browser: the microphone button is hidden", async ({ page }) =>
   await expect(page.getByLabel("Message Genie")).toBeVisible();
   await expect(mic(page)).toHaveCount(0);
 });
+
+async function orderStatuses(page: Page, request: APIRequestContext): Promise<string[]> {
+  const token = await page.evaluate(() => window.sessionStorage.getItem("twiggy_genie_session_token"));
+  const me = await request.get(`${BACKEND_URL}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+  const userId = ((await me.json()) as { id: string }).id;
+  const res = await request.get(`${BACKEND_URL}/__e2e/orders?user_id=${userId}`);
+  return ((await res.json()) as { orders: { status: string }[] }).orders.map((o) => o.status);
+}
+
+test("cancellation consent: a spoken change request and a typed 'maybe' never cancel; spoken 'yes cancel it' needs Done", async ({
+  page,
+  request,
+}) => {
+  await installFakeSpeech(page);
+  const sent = captureChatMessages(page);
+  await startGuest(page, "Cancel Consent");
+
+  // Place an order through the existing, unchanged flow (preview, then explicit Confirm).
+  await page.getByLabel("Message Genie").fill("Add Idli Sambar (D0005) to my cart");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/Added Idli Sambar \(D0005\) to your cart/i).last()).toBeVisible();
+  await page.getByLabel("Message Genie").fill("Preview my order");
+  await page.getByRole("button", { name: "Send" }).click();
+  const preview = page.getByRole("region", { name: "Order preview and confirmation" });
+  await preview.getByRole("button", { name: "Confirm & Place Order" }).click();
+  await expect(page.getByText(/has been placed/i).last()).toBeVisible();
+  expect(await orderStatuses(page, request)).toEqual(["PLACED"]);
+  // The simulated lifecycle may advance PLACED -> ACCEPTED; only CANCELLED matters here.
+  const notCancelled = async () => {
+    const statuses = await orderStatuses(page, request);
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]).not.toBe("CANCELLED");
+  };
+  const question = /Would you like me to cancel your current order\?/;
+  const chatDone = () =>
+    page
+      .waitForResponse((r) => r.request().method() === "POST" && r.url().includes("/api/chat"))
+      .then((r) => r.finished());
+
+  // Voice: an ordinary change request is sent after silence; the model's eager cancel is blocked.
+  const before = sent.length;
+  let reply = chatDone();
+  await mic(page).click();
+  await speech(page).final("actually I want to change my order");
+  await expect.poll(() => sent.length, { timeout: SILENCE_MS + 5000 }).toBe(before + 1);
+  await reply;
+  await expect(page.getByText(question).last()).toBeVisible();
+  await notCancelled();
+
+  // Typed: "maybe" is not consent.
+  reply = chatDone();
+  await page.getByLabel("Message Genie").fill("maybe");
+  await page.getByRole("button", { name: "Send" }).click();
+  await reply;
+  expect(sent.length).toBe(before + 2);
+  await notCancelled();
+
+  // Voice: "yes cancel it" is held after silence and is only sent by Done.
+  await mic(page).click();
+  await speech(page).final("yes cancel it");
+  await page.waitForTimeout(SILENCE_MS + 3000);
+  expect(sent.length).toBe(before + 2);
+  await expect(page.locator(".dictation-status")).toContainText(/never sent automatically/i);
+  await notCancelled();
+  reply = chatDone();
+  await done(page).click();
+  await reply;
+  expect(sent.length).toBe(before + 3);
+  expect(sent[sent.length - 1]).toBe("yes cancel it");
+  await expect(page.getByText(/has been cancelled/i).last()).toBeVisible();
+  expect(await orderStatuses(page, request)).toEqual(["CANCELLED"]);
+});

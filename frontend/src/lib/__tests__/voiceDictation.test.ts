@@ -346,6 +346,54 @@ test("an affirmative reply is never sent by the silence timer; it waits for Done
   assert.deepEqual(h.sent, ["Yes place the order"]);
 });
 
+test("spoken cancellation consent is held for Done wherever 'cancel' appears", () => {
+  for (const t of [
+    "Yes cancel it",
+    "cancel my order",
+    "could you please go ahead and cancel my current order for me",
+    "order cancel kar do",
+    "ऑर्डर कैंसिल कर दो",
+  ]) {
+    assert.equal(looksLikeConfirmation(t), true, t);
+  }
+});
+
+test("'actually I want to change my order' is an ordinary message: sent after 3 s of silence, not held", () => {
+  const h = setup();
+  h.ctl.start();
+  h.rec().say("actually I want to change my order");
+  h.clock.advance(2900);
+  assert.deepEqual(h.sent, []); // still listening before the 3 s timeout
+  assert.equal(h.ctl.snapshot().holdReason, null);
+  h.clock.advance(200);
+  h.clock.advance(2000); // recognizer stops and finalises
+  assert.deepEqual(h.sent, ["actually I want to change my order"]);
+});
+
+test("'yes cancel it' is never sent by the silence timer; only Done sends it, once", () => {
+  for (const phrase of ["yes cancel it", "cancel my order", "order cancel kar do"]) {
+    const h = setup();
+    h.ctl.start();
+    h.rec().say(phrase);
+    h.clock.advance(60000);
+    assert.deepEqual(h.sent, [], phrase);
+    assert.equal(h.ctl.snapshot().holdReason, "confirmation", phrase);
+    h.ctl.done();
+    h.ctl.done();
+    assert.deepEqual(h.sent, [phrase], phrase);
+  }
+});
+
+test("Cancel on a held 'cancel my order' dictation sends nothing", () => {
+  const h = setup();
+  h.ctl.start();
+  h.rec().say("cancel my order");
+  h.clock.advance(10000);
+  h.ctl.cancel();
+  h.clock.advance(60000);
+  assert.deepEqual(h.sent, []);
+});
+
 test("while an order preview is pending, no transcript is sent by silence", () => {
   const h = setup({}, { previewPending: true });
   h.ctl.start();

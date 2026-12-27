@@ -112,14 +112,25 @@ test("placed order streams live status into chat; cancel needs a second confirma
   await expect(page.getByText(/is accepted by the restaurant/i)).toBeVisible({ timeout: 20_000 });
   await expect(tracker.locator(".badge").first()).toHaveText(/Accepted|Preparing/);
 
+  // Cancellation uses the server's two-step consent handshake: a single-use token is
+  // requested only after the on-screen "Yes", then spent on the cancel request.
+  const cancelCalls: { path: string; body: string }[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /\/api\/orders\/[^/]+\/cancel(-consent)?$/.test(req.url())) {
+      cancelCalls.push({ path: new URL(req.url()).pathname, body: req.postData() ?? "" });
+    }
+  });
+
   await tracker.getByRole("button", { name: "Cancel Order" }).click();
   await tracker.getByRole("button", { name: "Keep order" }).click();
   await expect(tracker.getByRole("button", { name: "Cancel Order" })).toBeVisible();
+  expect(cancelCalls).toEqual([]); // "Keep order" issues no token
 
   await tracker.getByRole("button", { name: "Cancel Order" }).click();
   await tracker.getByRole("button", { name: "Yes, cancel order" }).click();
-  await expect(page.getByText(/is now CANCELLED/i)).toBeVisible();
   await expect(tracker.getByText(/Order cancelled/i)).toBeVisible();
+  expect(cancelCalls.map((c) => c.path.split("/").pop())).toEqual(["cancel-consent", "cancel"]);
+  expect(JSON.parse(cancelCalls[1].body).cancellation_token).toMatch(/^cxl_/);
 });
 
 test("voice input sends a spoken order and replies can be read aloud", async ({ page }) => {

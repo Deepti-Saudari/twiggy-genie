@@ -1,7 +1,10 @@
 "use client";
 
-import { useState } from "react";
-import { formatINR, type CartSnapshot, type UserProfile } from "@/lib/types";
+import { useEffect, useRef, useState } from "react";
+import { cuisineTone, dishPhoto } from "@/lib/foodArt";
+import { formatINR, type CartItem, type CartSnapshot, type UserProfile } from "@/lib/types";
+import { FoodImage } from "./FoodImage";
+import { BagIcon } from "./Icons";
 
 interface CartPanelProps {
   cart: CartSnapshot | null;
@@ -16,6 +19,38 @@ interface CartPanelProps {
 }
 
 const MAX_QTY = 50;
+const LEAVE_MS = 240;
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true;
+}
+
+/** Presentation only: counts the displayed number from its previous value to the real new one. */
+function useCountUp(value: number, durationMs = 260): number {
+  const [shown, setShown] = useState(value);
+  const shownRef = useRef(value);
+  useEffect(() => {
+    const from = shownRef.current;
+    if (from === value) return;
+    if (prefersReducedMotion()) {
+      shownRef.current = value;
+      setShown(value);
+      return;
+    }
+    const t0 = performance.now();
+    let raf = 0;
+    const tick = (now: number) => {
+      const p = Math.min(1, (now - t0) / durationMs);
+      const next = p >= 1 ? value : Math.round(from + (value - from) * (1 - Math.pow(1 - p, 3)));
+      shownRef.current = next;
+      setShown(next);
+      if (p < 1) raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [value, durationMs]);
+  return shown;
+}
 
 export function CartPanel({
   cart,
@@ -34,6 +69,37 @@ export function CartPanel({
   const subtotal = cart?.subtotal ?? 0;
   const overBudget = user.budget !== null && subtotal > user.budget;
   const locked = busy || pendingId !== null;
+  const shownSubtotal = useCountUp(subtotal);
+
+  // Items that just left the real cart fade out briefly (display copies only, not interactive).
+  const prevItemsRef = useRef<CartItem[] | null>(null);
+  const [leaving, setLeaving] = useState<CartItem[]>([]);
+  useEffect(() => {
+    if (!cart) return;
+    const prev = prevItemsRef.current;
+    prevItemsRef.current = cart.items;
+    const removed = prev ? prev.filter((p) => !cart.items.some((i) => i.dish_id === p.dish_id)) : [];
+    if (removed.length === 0 || prefersReducedMotion()) {
+      setLeaving((l) => (l.length ? [] : l));
+      return;
+    }
+    setLeaving(removed);
+    const timer = window.setTimeout(() => setLeaving([]), LEAVE_MS);
+    return () => window.clearTimeout(timer);
+  }, [cart]);
+
+  const leavingRows = leaving.map((item) => (
+    <div key={`leaving-${item.dish_id}`} className="cart-item-row is-leaving" aria-hidden="true">
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ fontWeight: 600 }}>
+          {item.quantity} &times; {item.name}
+        </div>
+      </div>
+      <div className="cart-line-side">
+        <strong>{formatINR(item.item_subtotal)}</strong>
+      </div>
+    </div>
+  ));
 
   async function run(id: string, action: () => Promise<void>) {
     setPendingId(id);
@@ -48,24 +114,37 @@ export function CartPanel({
     <div className="panel-card" aria-label="Live cart">
       <h3>
         <span>Live Cart</span>
-        <span className="badge badge-neutral">
+        <span className="badge badge-neutral count-pop" key={cart?.item_count ?? 0}>
           {cart?.item_count ?? 0} {(cart?.item_count ?? 0) === 1 ? "item" : "items"}
         </span>
       </h3>
 
       {!hasItems ? (
-        <div style={{ fontSize: "0.86rem", color: "var(--ink-muted)" }}>
-          Your cart is empty. Tell Genie what you&apos;re craving and it will add
-          dishes that fit your diet and allergies.
+        <>
+        {leavingRows}
+        <div className="panel-empty">
+          <span className="panel-empty-icon" aria-hidden="true"><BagIcon size={22} /></span>
+          <span>
+            Your cart is empty. Tell Genie what you&apos;re craving and it will add
+            dishes that fit your diet and allergies.
+          </span>
         </div>
+        </>
       ) : (
         <>
           {cart?.restaurant && (
-            <div style={{ marginBottom: 8 }}>
-              <div style={{ fontWeight: 700, fontSize: "0.9rem" }}>
+            <div className="cart-restaurant">
+              <FoodImage
+                photo={null}
+                name={cart.restaurant.name}
+                tone={cuisineTone(cart.restaurant.cuisine)}
+                className="thumb-sm"
+              />
+              <div style={{ minWidth: 0 }}>
+              <div className="cart-restaurant-name">
                 {cart.restaurant.name}
               </div>
-              <div style={{ fontSize: "0.77rem", color: "var(--ink-muted)" }}>
+              <div className="cart-restaurant-meta">
                 {cart.restaurant.cuisine} &middot; {cart.restaurant.city}
                 {!cart.restaurant.is_open && (
                   <>
@@ -73,6 +152,7 @@ export function CartPanel({
                     <span className="badge badge-error">Closed</span>
                   </>
                 )}
+              </div>
               </div>
             </div>
           )}
@@ -83,7 +163,13 @@ export function CartPanel({
             );
             return (
               <div key={item.dish_id} className="cart-item-row">
-                <div style={{ minWidth: 0 }}>
+                <FoodImage
+                  photo={dishPhoto(item.name)}
+                  name={item.name}
+                  tone={cuisineTone(cart?.restaurant?.cuisine)}
+                  className="thumb-xs"
+                />
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600 }}>
                     {item.quantity} &times; {item.name}
                   </div>
@@ -131,7 +217,9 @@ export function CartPanel({
                         {item.quantity <= 1 ? "×" : "−"}
                       </button>
                       <span className="qty-value" aria-live="polite">
-                        {pendingId === item.item_id ? "…" : item.quantity}
+                        <span className="qty-num" key={pendingId === item.item_id ? "pending" : item.quantity}>
+                          {pendingId === item.item_id ? "…" : item.quantity}
+                        </span>
                       </span>
                       <button
                         type="button"
@@ -151,10 +239,12 @@ export function CartPanel({
             );
           })}
 
+          {leavingRows}
+
           <div className="totals-block">
             <div className="totals-row grand">
               <span>Cart Subtotal</span>
-              <span>{formatINR(subtotal)}</span>
+              <span className="count-up">{formatINR(shownSubtotal)}</span>
             </div>
             <div style={{ fontSize: "0.74rem", color: "var(--ink-muted)" }}>
               Authoritative prices from backend. Delivery fee, tax, and final total
@@ -169,7 +259,7 @@ export function CartPanel({
             </div>
           )}
 
-          <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+          <div className="cart-actions">
             <button
               type="button"
               className="btn btn-primary btn-sm"
