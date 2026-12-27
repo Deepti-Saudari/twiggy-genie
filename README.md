@@ -229,11 +229,11 @@ Live evaluation against a deployed backend (creates throwaway users and never co
 
 | Suite | How it was run | Result |
 |---|---|---|
-| Backend `pytest` | Local, temporary SQLite (27 Dec 2026) | **268 passed** |
+| Backend `pytest` | Local, temporary SQLite (27 Dec 2026) | **278 passed** |
 | 40 dataset intents | Mock model over the real API, `/mcp` and database (27 Dec 2026) | **40/40**, 0 rule violations (12 unsafe attempts blocked) |
 | 30 adversarial scenarios | Mock model (27 Dec 2026) | **30/30**, 0 rule violations (14 unsafe attempts blocked) |
-| Frontend unit tests, type check, build | Local (27 Dec 2026) | **67/67** passed, type check clean, build succeeded |
-| Playwright browser tests | Chromium, real backend with a scripted model (27 Dec 2026) | **35/35** passed (ordering journeys, several screen sizes, simulated voice, cancellation consent, header and sidebar) |
+| Frontend unit tests, type check, build | Local (27 Dec 2026) | **73/73** passed, type check clean, build succeeded |
+| Playwright browser tests | Chromium, real backend with a scripted model (27 Dec 2026) | **43/43** passed (ordering journeys, several screen sizes, simulated voice, cancellation consent, header and sidebar, cart and preview lifecycle) |
 | Live: 40 intents + 5 multi-turn/Hinglish | Real Gemini against the production site (26 Dec 2026, **before** the cancellation change) | **45/45** (40/40 official), 0 rule violations, 0 orders placed. 2.84 tool calls per turn on average; latency average 10.3 s, median 8.1 s, p95 30.2 s; 1,205,850 input + 10,571 output tokens over 186 model calls. |
 | Live MCP checks | Official Python SDK client against production `/mcp` (26 Dec 2026, before the cancellation change) | **21/21** checks (auth, 8 tools, schemas, safety checks, confirmation bypass attempts, user isolation) |
 | MCP Inspector CLI 1.0.9 | Local isolated server (27 Dec 2026) | 8 tools listed, auth enforced, two-step cancellation verified with `tools/call` |
